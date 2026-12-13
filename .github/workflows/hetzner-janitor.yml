@@ -1,0 +1,59 @@
+name: Hetzner janitor
+
+# Safety net for every ephemeral Hetzner test server in the project, from any repo:
+# deletes servers carrying a `purpose` label once they are older than their
+# `ttl-hours` label (default 6), then firewalls and SSH keys of runs that have no
+# servers left. Servers without a `purpose` label are never touched.
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only list what would be deleted"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  janitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+      DRY_RUN: ${{ inputs.dry_run || false }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Skip without token
+        id: tok
+        run: |
+          if [ -z "$HCLOUD_TOKEN" ]; then echo "No HCLOUD_TOKEN; nothing to do."; echo "skip=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Install hcloud CLI
+        if: steps.tok.outputs.skip != 'true'
+        run: bash .github/scripts/install-hcloud.sh
+      - name: Delete expired servers, firewalls and SSH keys
+        if: steps.tok.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          now="$(date -u +%s)"
+          del() { if [ "$DRY_RUN" = true ]; then echo "would delete $*"; else hcloud "$1" delete "$2"; echo "deleted $*"; fi; }
+          hcloud server list -l purpose -o json | jq -r '.[] | [.name, .created, (.labels["ttl-hours"] // "6")] | @tsv' |
+          while IFS=$'\t' read -r name created ttl; do
+            age_h=$(( (now - $(date -u -d "$created" +%s)) / 3600 ))
+            echo "server $name age=${age_h}h ttl=${ttl}h"
+            if [ "$age_h" -ge "$ttl" ]; then del server "$name"; fi
+          done
+          sleep 15
+          live_runs="$(hcloud server list -l purpose -o json | jq -r '.[].labels.run // empty' | sort -u)"
+          for kind in firewall ssh-key; do
+            hcloud "$kind" list -l purpose -o json | jq -r '.[] | [.name, .created, (.labels.run // "")] | @tsv' |
+            while IFS=$'\t' read -r name created run; do
+              age_m=$(( (now - $(date -u -d "$created" +%s)) / 60 ))
+              if [ -n "$run" ] && [ "$age_m" -ge 60 ] && ! grep -qx "$run" <<<"$live_runs"; then del "$kind" "$name" || true; fi
+            done
+          done
+          echo "Remaining servers with a purpose label:"
+          hcloud server list -l purpose

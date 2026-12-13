@@ -19,6 +19,12 @@ bash infra/hetzner/teardown.sh                  # ALWAYS
 
 A WAN path between two Hetzner locations: `RECEIVER_LOCATION=ash bash infra/hetzner/start_wan_test.sh`, then `bash infra/linux/run_test.sh --campaign`.
 
-Defaults: sender `cax21` (ARM, 4 vCPU, 8 GB) in `fsn1`; receiver `cpx21` (x86), because ARM types are not offered in every location. Override with `HCLOUD_SENDER_TYPE`, `HCLOUD_RECEIVER_TYPE`, `SENDER_LOCATION`. Check current types and prices with `hcloud server-type list` before a run.
+Defaults: sender `ccx23` (x86, 4 dedicated vCPU, 16 GB) in `fsn1`, because dedicated vCPUs give steadier benchmark numbers; receiver `ccx13` (x86, 2 dedicated vCPU), offered in EU and US locations. The older `cpx21` type is no longer orderable in EU locations. Override with `HCLOUD_SENDER_TYPE`, `HCLOUD_RECEIVER_TYPE`, `SENDER_LOCATION`. Check current types and prices with `hcloud server-type list` before a run.
 
-Status: written against the hcloud CLI documentation, not yet run against a live project. The first run should be watched, and `hcloud server list -l purpose=sct-wan-test` checked after the teardown.
+## From GitHub Actions (recommended)
+
+[`.github/workflows/hetzner-campaign.yml`](../../.github/workflows/hetzner-campaign.yml) runs start, test, upload and teardown in one job, with the token in the `HCLOUD_TOKEN` secret. Modes: `dry-run` (creates nothing; checks the token, prices and availability), `campaign-only`, `wan`, `wan-and-campaign`. The teardown step runs even when the test fails or the job is cancelled, and fails loudly if a server of the run is left.
+
+Every resource carries `purpose`, `run` and `ttl-hours` labels. [`.github/workflows/hetzner-janitor.yml`](../../.github/workflows/hetzner-janitor.yml) runs hourly and deletes any server with a `purpose` label once it is older than its `ttl-hours`, then orphaned firewalls and SSH keys. Use a Hetzner project that holds only ephemeral test servers.
+
+Status: the first live run should be watched; check the job summary for the teardown line.

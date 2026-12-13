@@ -1,0 +1,142 @@
+name: Hetzner campaign
+
+# Manual only. Creates Hetzner Cloud servers, runs the WAN test and/or the netem
+# campaign (infra/linux/run_test.sh), uploads the results and ALWAYS deletes the
+# servers. "dry-run" creates nothing: it checks the token, prices and availability.
+# Needs the secret HCLOUD_TOKEN (Hetzner project token, read/write).
+# Safety net: .github/workflows/hetzner-janitor.yml deletes anything older than its ttl-hours label.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry-run creates nothing"
+        type: choice
+        default: dry-run
+        options: [dry-run, campaign-only, wan, wan-and-campaign]
+      sender_type:
+        description: "Sender server type (sender is in fsn1)"
+        type: choice
+        default: ccx23
+        options: [ccx13, ccx23, ccx33, cax21]
+      receiver_location:
+        description: "Receiver location (wan modes only)"
+        type: choice
+        default: ash
+        options: [ash, hil, hel1, nbg1, sin]
+      receiver_type:
+        description: "Receiver server type (wan modes only)"
+        type: choice
+        default: ccx13
+        options: [ccx13, ccx23, cpx22, cax11]
+      ttl_hours:
+        description: "Janitor deletes these servers after this many hours"
+        type: choice
+        default: "6"
+        options: ["4", "6", "8"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hetzner-campaign
+  cancel-in-progress: false
+
+jobs:
+  campaign:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+      SCT_REF: ${{ github.sha }}
+      SCT_STATE: /tmp/sct-wan.env
+      SCT_RUN_TAG: sct-wan-gh${{ github.run_id }}-${{ github.run_attempt }}
+      SCT_TTL_HOURS: ${{ inputs.ttl_hours }}
+      SENDER_LOCATION: fsn1
+      HCLOUD_SENDER_TYPE: ${{ inputs.sender_type }}
+      HCLOUD_RECEIVER_TYPE: ${{ inputs.receiver_type }}
+      MODE: ${{ inputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check token
+        run: |
+          if [ -z "$HCLOUD_TOKEN" ]; then
+            echo "::error::Secret HCLOUD_TOKEN is not set (repository or organization secret)."; exit 1
+          fi
+
+      - name: Install hcloud CLI
+        run: bash .github/scripts/install-hcloud.sh
+
+      - name: Preflight (prices, availability, leftovers)
+        run: |
+          set -euo pipefail
+          check() { # type location
+            local type="$1" loc="$2" id price ok
+            id="$(hcloud server-type describe "$type" -o json | jq .id)"
+            price="$(hcloud server-type describe "$type" -o json \
+              | jq -r --arg l "$loc" '.prices[] | select(.location==$l) | .price_hourly.net')"
+            ok="$(hcloud datacenter list -o json | jq -r --arg l "$loc" --argjson id "$id" \
+              'any(.[]; .location.name==$l and (.server_types.available | index($id)) != null)')"
+            echo "| $type | $loc | ${price:-?} | $ok |" >> "$GITHUB_STEP_SUMMARY"
+            [ "$ok" = true ] || { echo "::error::$type is not available in $loc"; return 1; }
+          }
+          {
+            echo "### Preflight ($MODE)"
+            echo "| Type | Location | EUR/h net | Available |"; echo "|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          fail=0
+          check "$HCLOUD_SENDER_TYPE" "$SENDER_LOCATION" || fail=1
+          case "$MODE" in wan*) check "$HCLOUD_RECEIVER_TYPE" "${{ inputs.receiver_location }}" || fail=1 ;; esac
+          {
+            echo ""
+            echo "Servers already in the project with a purpose label:"
+            echo '```'
+            hcloud server list -l purpose -o columns=name,type,location,created,labels || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $fail
+
+      - name: Start servers
+        if: inputs.mode != 'dry-run'
+        run: |
+          case "$MODE" in wan*) export RECEIVER_LOCATION="${{ inputs.receiver_location }}" ;; esac
+          echo "started_utc=$(date -u +%FT%TZ)" >> "$GITHUB_STEP_SUMMARY"
+          bash infra/hetzner/start_wan_test.sh
+
+      - name: Run test
+        if: inputs.mode != 'dry-run'
+        run: |
+          case "$MODE" in
+            campaign-only)    bash infra/linux/run_test.sh --campaign-only ;;
+            wan)              bash infra/linux/run_test.sh ;;
+            wan-and-campaign) bash infra/linux/run_test.sh --campaign ;;
+          esac
+
+      - name: Collect cloud-init logs on failure
+        if: failure() && inputs.mode != 'dry-run'
+        run: |
+          # shellcheck disable=SC1090
+          source "$SCT_STATE" || exit 0
+          mkdir -p wan-results/debug
+          for ip in ${SENDER_IP:-} ${RECEIVER_IP:-}; do
+            ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -i "$SSH_KEY" "root@$ip" \
+              'tail -n 200 /var/log/sct-cloud-init.log' > "wan-results/debug/$ip.log" 2>&1 || true
+          done
+
+      - name: Upload results
+        if: always() && inputs.mode != 'dry-run'
+        uses: actions/upload-artifact@v4
+        with:
+          name: wan-results-hetzner-${{ github.run_id }}
+          path: wan-results/
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Teardown (always)
+        if: always() && inputs.mode != 'dry-run'
+        run: |
+          [ -f "$SCT_STATE" ] || echo "HCLOUD_RUN=$SCT_RUN_TAG" > "$SCT_STATE"
+          bash infra/hetzner/teardown.sh
+          echo "deleted_utc=$(date -u +%FT%TZ)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Teardown verified: no servers left with run=$SCT_RUN_TAG" >> "$GITHUB_STEP_SUMMARY"

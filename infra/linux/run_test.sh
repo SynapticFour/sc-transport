@@ -22,16 +22,16 @@ ARCH="${ARCH:-unknown}"
 PORT="${PORT:-9410}"
 
 SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/tmp/sct-wan-known-hosts
-          -o ConnectTimeout=15)
+          -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=10)
 [ -n "${SSH_KEY:-}" ] && SSH_OPTS+=(-i "$SSH_KEY")
 on() { local host="$1"; shift; ssh "${SSH_OPTS[@]}" "$ADMIN@$host" "$@"; }
 
 wait_ready() {
-  for i in $(seq 1 90); do
+  for i in $(seq 1 180); do
     if on "$1" test -f /tmp/sct-ready 2>/dev/null; then echo "$2 ready after $((i * 10))s"; return 0; fi
     sleep 10
   done
-  echo "ERROR: $2 not ready in 15 minutes; see /var/log/sct-cloud-init.log on the VM" >&2
+  echo "ERROR: $2 not ready in 30 minutes; see /var/log/sct-cloud-init.log on the VM" >&2
   return 1
 }
 wait_ready "$SENDER_IP" Sender

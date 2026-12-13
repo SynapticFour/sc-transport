@@ -9,24 +9,28 @@
 # Env (all optional):
 #   SENDER_LOCATION        default fsn1
 #   RECEIVER_LOCATION      unset = no receiver
-#   HCLOUD_SENDER_TYPE     default cax21 (ARM, 4 vCPU, 8 GB)
-#   HCLOUD_RECEIVER_TYPE   default cpx21 (x86; ARM types are not offered in every location)
+#   HCLOUD_SENDER_TYPE     default ccx23 (x86, 4 dedicated vCPU, 16 GB; dedicated = steadier numbers)
+#   HCLOUD_RECEIVER_TYPE   default ccx13 (x86, 2 dedicated vCPU; offered in EU and US locations)
+#   SCT_RUN_TAG            run label (default sct-wan-<UTC time>); teardown deletes everything with it
+#   SCT_TTL_HOURS          default 6; the janitor workflow deletes servers older than this
 #   SCT_REF, SCT_STATE (default /tmp/sct-wan.env), SCT_SSH_KEY (default /tmp/sct-hetzner-key)
 #
 # Needs the hcloud CLI with a project token (`hcloud context create sct-wan`).
-# Written against the hcloud CLI documentation; not yet run against a live project.
+# In CI: .github/workflows/hetzner-campaign.yml runs this, the test and the teardown.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 LINUX="$HERE/../linux"
 SENDER_LOCATION="${SENDER_LOCATION:-fsn1}"
 RECEIVER_LOCATION="${RECEIVER_LOCATION:-}"
-SENDER_TYPE="${HCLOUD_SENDER_TYPE:-cax21}"
-RECEIVER_TYPE="${HCLOUD_RECEIVER_TYPE:-cpx21}"
+SENDER_TYPE="${HCLOUD_SENDER_TYPE:-ccx23}"
+RECEIVER_TYPE="${HCLOUD_RECEIVER_TYPE:-ccx13}"
 STATE="${SCT_STATE:-/tmp/sct-wan.env}"
 SSH_KEY="${SCT_SSH_KEY:-/tmp/sct-hetzner-key}"
 PORT=9410
-TAG="sct-wan-$(date -u +%Y%m%d%H%M%S)"
+TAG="${SCT_RUN_TAG:-sct-wan-$(date -u +%Y%m%d%H%M%S)}"
+TTL="${SCT_TTL_HOURS:-6}"
+LABELS=(--label purpose=sct-wan-test --label run="$TAG" --label ttl-hours="$TTL")
 
 if [ -z "${SCT_REF:-}" ]; then
   head="$(git -C "$HERE" rev-parse HEAD 2>/dev/null || true)"
@@ -40,14 +44,17 @@ fi
 command -v hcloud >/dev/null || { echo "hcloud CLI not found" >&2; exit 1; }
 hcloud server list >/dev/null || { echo "No hcloud context; run 'hcloud context create'" >&2; exit 1; }
 
+# Partial state first, so teardown.sh can clean up even if a later step fails.
+printf 'HCLOUD_RUN=%s\n' "$TAG" > "$STATE"
+
 [ -f "$SSH_KEY" ] || ssh-keygen -q -t ed25519 -N "" -f "$SSH_KEY" -C sct-hetzner-wan
 MY_IP="$(curl -fsS https://api.ipify.org)"
-hcloud ssh-key create --name "$TAG" --public-key-from-file "$SSH_KEY.pub" --label purpose=sct-wan-test >/dev/null
+hcloud ssh-key create --name "$TAG" --public-key-from-file "$SSH_KEY.pub" "${LABELS[@]}" >/dev/null
 
 # SSH only from this machine. The QUIC rule for the receiver is added once the sender has an IP.
 RULES="$(mktemp)"
 printf '[{"direction":"in","protocol":"tcp","port":"22","source_ips":["%s/32"]}]\n' "$MY_IP" > "$RULES"
-hcloud firewall create --name "$TAG" --rules-file "$RULES" --label purpose=sct-wan-test >/dev/null
+hcloud firewall create --name "$TAG" --rules-file "$RULES" "${LABELS[@]}" >/dev/null
 rm -f "$RULES"
 
 make_server() { # name type location role
@@ -56,7 +63,7 @@ make_server() { # name type location role
     tail -n +2 "$LINUX/prepare_host.sh"; } > "$data"
   hcloud server create --name "$1" --type "$2" --image ubuntu-24.04 --location "$3" \
     --ssh-key "$TAG" --firewall "$TAG" --user-data-from-file "$data" \
-    --label purpose=sct-wan-test --label run="$TAG" >/dev/null
+    "${LABELS[@]}" >/dev/null
   rm -f "$data"
   hcloud server ip "$1"
 }
