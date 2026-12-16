@@ -11,12 +11,12 @@ ssh-keygen -q -t ed25519 -N "" -f "$tmp/key"
 cp "$tmp/key.pub" "$tmp/authorized_keys"
 cat > "$tmp/Dockerfile" <<'DOCKER'
 FROM ubuntu:24.04
-RUN apt-get update -qq && apt-get install -y -qq openssh-server procps kmod >/dev/null && mkdir -p /run/sshd /root/.ssh
+RUN apt-get -o Acquire::Retries=5 update -qq && apt-get -o Acquire::Retries=5 install -y -qq openssh-server procps kmod >/dev/null && mkdir -p /run/sshd /root/.ssh
 COPY authorized_keys /root/.ssh/authorized_keys
 RUN chmod 700 /root/.ssh && chmod 600 /root/.ssh/authorized_keys
 CMD ["/usr/sbin/sshd", "-D"]
 DOCKER
-docker build -q -t sct-bench-selftest "$tmp" >/dev/null
+docker build --progress=plain -t sct-bench-selftest "$tmp"
 for c in a b; do docker run -d --name "sct-bench-$c" sct-bench-selftest >/dev/null; done
 ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "sct-bench-$1"; }
 

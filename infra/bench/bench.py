@@ -89,8 +89,8 @@ def prepare(host, peer):
         "command -v cloud-init >/dev/null && timeout 600 cloud-init status --wait >/dev/null 2>&1 || true; "
         "export DEBIAN_FRONTEND=noninteractive; "
         "command -v iperf3 >/dev/null && command -v rsync >/dev/null || { "
-        "apt-get -o DPkg::Lock::Timeout=600 update -qq; "
-        "apt-get -o DPkg::Lock::Timeout=600 install -y -qq iperf3 rsync iputils-ping >/dev/null; }; "
+        "apt-get -o Acquire::Retries=5 -o DPkg::Lock::Timeout=600 update -qq; "
+        "apt-get -o Acquire::Retries=5 -o DPkg::Lock::Timeout=600 install -y -qq iperf3 rsync iputils-ping >/dev/null; }; "
         "sysctl -qw net.core.rmem_max=33554432 net.core.wmem_max=33554432 || true; "
         "modprobe tcp_bbr 2>/dev/null || true; "
         "if command -v ufw >/dev/null && ufw status | grep -q 'Status: active'; then "
@@ -102,8 +102,8 @@ def prepare(host, peer):
 def build_on(host, ref):
     log(f"building sct at {ref} on the sender (about 10 minutes)")
     host.sudo(
-        "export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=600 update -qq; "
-        "apt-get -o DPkg::Lock::Timeout=600 install -y -qq build-essential git curl pkg-config >/dev/null"
+        "export DEBIAN_FRONTEND=noninteractive; apt-get -o Acquire::Retries=5 -o DPkg::Lock::Timeout=600 update -qq; "
+        "apt-get -o Acquire::Retries=5 -o DPkg::Lock::Timeout=600 install -y -qq build-essential git curl pkg-config >/dev/null"
     )
     host.run(
         "command -v ~/.cargo/bin/cargo >/dev/null || "
