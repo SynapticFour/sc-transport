@@ -31,6 +31,9 @@ enum Command {
         parallel: usize,
         #[arg(long)]
         bandwidth: Option<u64>,
+        /// Research: add Reed-Solomon parity and duplicates (25 % or more extra traffic)
+        #[arg(long, default_value_t = false)]
+        redundancy: bool,
         /// Honor receiver ManifestAck bitmap/hashes. Pair with `sct recv --resume`.
         #[arg(long, default_value_t = false)]
         resume: bool,
@@ -96,6 +99,7 @@ async fn main() -> Result<()> {
             compression,
             parallel,
             bandwidth,
+            redundancy,
             resume,
             verify,
             json: as_json,
@@ -125,6 +129,7 @@ async fn main() -> Result<()> {
                 conn,
                 SenderConfig {
                     max_parallel_chunks: parallel,
+                    redundancy,
                     compression: selected,
                     require_final_ack: verify,
                     progress_callback: Some(Arc::new(move |p| {
@@ -178,8 +183,14 @@ async fn main() -> Result<()> {
                 println!("received: {}", out.display());
             } else {
                 loop {
-                    let out = receiver.accept_transfer().await?;
-                    println!("received: {}", out.display());
+                    // One bad or aborted transfer must not stop the service.
+                    match receiver.accept_transfer().await {
+                        Ok(out) => println!("received: {}", out.display()),
+                        Err(err) => {
+                            eprintln!("transfer failed: {err:#}");
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        }
+                    }
                 }
             }
         }

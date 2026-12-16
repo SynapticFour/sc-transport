@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# One command: create servers at Vultr, benchmark sct against rsync and TCP, delete the servers.
+# The servers are deleted on success, on failure and on Ctrl-C.
+#
+#   export VULTR_API_KEY=...
+#   bash infra/vultr/run.sh --dry-run            # prices and availability, creates nothing
+#   FROM=fra TO=jnb,sgp bash infra/vultr/run.sh
+#   MODE=campaign TTL_HOURS=5 bash infra/vultr/run.sh   # netem campaign, one server, 1-3 h
+#
+# Env: FROM (fra), TO (jnb, comma separated), SIZES (100,1000 MB), REPEATS (3), TTL_HOURS (3),
+#      MAX_USD (1), SCT_BINARY (Linux binary; without it the sender builds SCT_REF), SCT_REF (main),
+#      OUT (wan-results/<time>)
+# Needs python3 and ssh. Region codes: https://api.vultr.com/v2/regions
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+MODE="${MODE:-wan}" FROM="${FROM:-fra}" TO="${TO:-jnb}" SIZES="${SIZES:-100,1000}" REPEATS="${REPEATS:-3}"
+case "$MODE" in
+  wan) ;;
+  campaign) TO="" ;;
+  *) echo "MODE must be wan or campaign" >&2; exit 2 ;;
+esac
+common=(--from "$FROM" --to "$TO" --ttl "${TTL_HOURS:-3}" --max-usd "${MAX_USD:-1}")
+python3 infra/vultr/vultr.py plan "${common[@]}"
+[ "${1:-}" = "--dry-run" ] && exit 0
+
+work="$(mktemp -d)"
+state="$work/state.json"
+out="${OUT:-wan-results/$(date -u +%Y%m%dT%H%M%SZ)}"
+finish() {
+  trap - EXIT INT TERM
+  if [ -f "$state" ]; then
+    python3 infra/vultr/vultr.py down --state "$state" || {
+      echo "Servers may still be running and cost money. State: $state" >&2; exit 1; }
+  fi
+  rm -rf "$work"
+}
+trap finish EXIT
+trap 'exit 130' INT TERM
+
+ssh-keygen -q -t ed25519 -N "" -C sct-bench -f "$work/key"
+python3 infra/vultr/vultr.py up "${common[@]}" --key "$work/key.pub" --state "$state" \
+  --run "${RUN_TAG:-run-$(date -u +%s)}"
+
+field() { python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["servers"]; print(eval(sys.argv[2],{"s":s}))' "$state" "$1"; }
+
+if [ "$MODE" = campaign ]; then
+  export SCT_STATE="$work/wan.env" SCT_SSH_KEY="$work/key" PROVIDER=vultr SENDER_LOCATION="$FROM"
+  sender="$(field "s[0]['ip']")"
+  for _ in $(seq 60); do
+    ssh -i "$work/key" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/tmp/sct-wan-known-hosts \
+      -o BatchMode=yes -o ConnectTimeout=10 "root@$sender" true 2>/dev/null && break
+    sleep 5
+  done
+  bash infra/linux/hosts.sh "root@$sender"
+  bash infra/linux/run_test.sh --campaign-only
+  exit
+fi
+
+if [ -n "${SCT_BINARY:-}" ]; then
+  source_args=(--binary "$SCT_BINARY" --commit "${SCT_REF:-unknown}")
+else
+  source_args=(--build "${SCT_REF:-main}")
+fi
+failed=0
+n="$(field 'len(s)')"
+for i in $(seq 1 $((n - 1))); do
+  region="$(field "s[$i]['region']")"
+  python3 infra/bench/bench.py --key "$work/key" "${source_args[@]}" \
+    --sender "root@$(field "s[0]['ip']")" --receiver "root@$(field "s[$i]['ip']")" \
+    --sizes "$SIZES" --repeats "$REPEATS" --out "$out/$FROM-$region" \
+    --provider "Vultr $(field "s[0]['plan']")" \
+    --sender-location "$(field "s[0]['city']")" --receiver-location "$(field "s[$i]['city']")" || failed=1
+done
+exit "$failed"

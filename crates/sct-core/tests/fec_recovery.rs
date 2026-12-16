@@ -49,7 +49,7 @@ fn rs_recovers_missing_framed_data_shard_like_receiver() {
     let p0 = Packet {
         id: PacketId(0),
         seq: 0,
-        payload: framed_chunk(0, b"chunk-zero-bytes!!"),
+        payload: framed_chunk(0, b"chunk-zero-bytes!!").into(),
         is_parity: false,
         meta: PacketMeta {
             id: 0,
@@ -64,7 +64,7 @@ fn rs_recovers_missing_framed_data_shard_like_receiver() {
     let p1 = Packet {
         id: PacketId(1),
         seq: 1,
-        payload: framed_chunk(1, b"chunk-one-bytes!!!"),
+        payload: framed_chunk(1, b"chunk-one-bytes!!!").into(),
         is_parity: false,
         meta: PacketMeta {
             id: 1,
@@ -89,7 +89,7 @@ fn rs_recovers_missing_framed_data_shard_like_receiver() {
         sct_core::protocol::decode(parity_desc_bytes).expect("parity desc");
 
     let group: Vec<Option<Vec<u8>>> =
-        vec![Some(p0.payload.clone()), None, Some(parity_body.to_vec())];
+        vec![Some(p0.payload.to_vec()), None, Some(parity_body.to_vec())];
 
     let rs = ReedSolomon::new(data_shards, parity_shards).expect("rs");
     let max_len = group.iter().flatten().map(|v| v.len()).max().unwrap_or(0);
@@ -126,7 +126,7 @@ fn rs_recovers_with_four_data_two_parity() {
             Packet {
                 id: PacketId(i),
                 seq: i,
-                payload: framed_chunk_sender_style(i, &body, CHUNK_SIZE, data_shards),
+                payload: framed_chunk_sender_style(i, &body, CHUNK_SIZE, data_shards).into(),
                 is_parity: false,
                 meta: PacketMeta {
                     id: i,
@@ -144,9 +144,9 @@ fn rs_recovers_with_four_data_two_parity() {
     assert_eq!(encoded.len(), data_shards + parity_shards);
 
     let mut group: Vec<Option<Vec<u8>>> = (0..data_shards + parity_shards).map(|_| None).collect();
-    group[0] = Some(packets[0].payload.clone());
-    group[2] = Some(packets[2].payload.clone());
-    group[3] = Some(packets[3].payload.clone());
+    group[0] = Some(packets[0].payload.to_vec());
+    group[2] = Some(packets[2].payload.to_vec());
+    group[3] = Some(packets[3].payload.to_vec());
     for (pi, pkt) in encoded[data_shards..].iter().enumerate() {
         let desc_len = u32::from_be_bytes(pkt.payload[0..4].try_into().unwrap()) as usize;
         let body = pkt.payload[4 + desc_len..].to_vec();
@@ -187,7 +187,7 @@ fn rs_recovers_two_data_two_parity_missing_shard_one() {
             Packet {
                 id: PacketId(i),
                 seq: i,
-                payload: framed_chunk_sender_style(i, &body, CHUNK_SIZE, data_shards),
+                payload: framed_chunk_sender_style(i, &body, CHUNK_SIZE, data_shards).into(),
                 is_parity: false,
                 meta: PacketMeta {
                     id: i,
@@ -207,7 +207,7 @@ fn rs_recovers_two_data_two_parity_missing_shard_one() {
         let desc_len = u32::from_be_bytes(pkt.payload[0..4].try_into().unwrap()) as usize;
         group[data_shards + pi] = Some(pkt.payload[4 + desc_len..].to_vec());
     }
-    group[0] = Some(packets[0].payload.clone());
+    group[0] = Some(packets[0].payload.to_vec());
     let rs = ReedSolomon::new(data_shards, parity_shards).expect("rs");
     let max_len = group.iter().flatten().map(|v| v.len()).max().unwrap_or(0);
     let mut shards: Vec<Option<Vec<u8>>> = group
@@ -242,7 +242,7 @@ fn rs_recovers_out_of_order_four_data_two_parity() {
             Packet {
                 id: PacketId(i),
                 seq: i,
-                payload: framed_chunk_sender_style(i, &body, CHUNK_SIZE, data_shards),
+                payload: framed_chunk_sender_style(i, &body, CHUNK_SIZE, data_shards).into(),
                 is_parity: false,
                 meta: PacketMeta {
                     id: i,
@@ -260,9 +260,9 @@ fn rs_recovers_out_of_order_four_data_two_parity() {
 
     // Simulate streams: chunks 0, 2, 3, then parity — shard 1 still missing.
     let mut group: Vec<Option<Vec<u8>>> = (0..data_shards + parity_shards).map(|_| None).collect();
-    group[0] = Some(packets[0].payload.clone());
-    group[2] = Some(packets[2].payload.clone());
-    group[3] = Some(packets[3].payload.clone());
+    group[0] = Some(packets[0].payload.to_vec());
+    group[2] = Some(packets[2].payload.to_vec());
+    group[3] = Some(packets[3].payload.to_vec());
     for (pi, pkt) in encoded[data_shards..].iter().enumerate() {
         let desc_len = u32::from_be_bytes(pkt.payload[0..4].try_into().unwrap()) as usize;
         group[data_shards + pi] = Some(pkt.payload[4 + desc_len..].to_vec());

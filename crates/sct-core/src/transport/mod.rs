@@ -220,6 +220,9 @@ fn suggested_socket_buffer_bytes(config: &TransportConfig) -> u64 {
     (bdp_bytes * 4).max(32 * 1024 * 1024)
 }
 
+const STREAM_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
+const CONNECTION_WINDOW_BYTES: u32 = 64 * 1024 * 1024;
+
 fn apply_sparq_quinn_transport(
     transport: &mut quinn::TransportConfig,
     config: &TransportConfig,
@@ -235,6 +238,11 @@ fn apply_sparq_quinn_transport(
             .try_into()
             .map_err(|e| TransportError::Quic(format!("invalid idle timeout: {e}")))?,
     ));
+    // quinn's defaults (1.25 MB per stream, 10 MB in flight) cap a transfer at 10 MB per round
+    // trip. This allows 1 Gbit/s at 500 ms RTT.
+    transport.stream_receive_window(STREAM_WINDOW_BYTES.into());
+    transport.receive_window(CONNECTION_WINDOW_BYTES.into());
+    transport.send_window(CONNECTION_WINDOW_BYTES.into());
     // RFC 9221 datagrams: speculative FEC/NACK copies. Not FASP; IETF QUIC only.
     transport.datagram_receive_buffer_size(Some(1 << 20));
     transport.datagram_send_buffer_size(1 << 20);

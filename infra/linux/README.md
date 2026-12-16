@@ -4,11 +4,23 @@ The test and the campaign need only Ubuntu 24.04 hosts with root (or passwordles
 
 | Way | Hosts | Cost | Start | Teardown |
 |-----|-------|------|-------|----------|
-| [Hetzner Cloud](../hetzner/README.md) | created and deleted per run, billed by the hour | cents per campaign | `bash infra/hetzner/start_wan_test.sh` | `bash infra/hetzner/teardown.sh` |
+| [Vultr](../vultr/README.md) | created and deleted per run, billed by the hour | about 0.06 USD per hour for two | `bash infra/vultr/run.sh` | automatic |
 | [Azure](../azure/README.md) | created and deleted per run | cents per hour plus traffic | `bash infra/azure/start_wan_test.sh` | `bash infra/azure/teardown.sh` |
-| Your own hosts (Google, Hostman, Vultr, Contabo, a lab server) | already there | what you pay anyway | `bash infra/linux/hosts.sh user@sender [user@receiver]` | nothing is created |
+| Your own hosts (Contabo, RackNerd, a lab server) | already there | what you pay anyway | `bash infra/linux/hosts.sh user@sender [user@receiver]` | nothing is created |
 
-Every start script writes the same state file (`/tmp/sct-wan.env`, or `SCT_STATE`). Then, for all three:
+## Compare sct with rsync and TCP on your own hosts
+
+One command from your computer, for two Debian/Ubuntu hosts with root or passwordless sudo:
+
+```bash
+python3 infra/bench/bench.py --sender root@CONTABO --receiver root@RACKNERD --build main
+```
+
+It builds `sct` on the sender and copies the binary to the receiver, so the receiver may be small. It installs `iperf3` and `rsync`, raises the UDP buffer limits until the next reboot, and removes its files, key and ufw rules at the end. Open UDP 9410 and TCP+UDP 5201 in the provider's firewall if there is one. Swap the hosts to measure the other direction.
+
+## WAN test and netem campaign
+
+The Azure start script and `hosts.sh` write the same state file (`/tmp/sct-wan.env`, or `SCT_STATE`). Then:
 
 ```bash
 bash infra/linux/run_test.sh                  # real WAN path, 3 runs (needs a receiver)

@@ -1,0 +1,24 @@
+name: Vultr janitor
+
+# Deletes benchmark servers that outlived their time limit, e.g. after a crashed run on a laptop.
+# Only touches servers, firewalls and SSH keys marked "sct-bench".
+# GitHub pauses scheduled workflows after 60 days without repository activity.
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  janitor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          if [ -z "$VULTR_API_KEY" ]; then echo "No VULTR_API_KEY, nothing to do."; exit 0; fi
+          python3 infra/vultr/vultr.py janitor

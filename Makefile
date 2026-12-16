@@ -11,7 +11,7 @@ LOSS ?= 0.008
 
 # Serial sct-core integration binaries (matches .github/workflows/ci.yml).
 SCT_CORE_ITESTS := completion_campaign completion_first_ab delta_transfer transfer_smoke \
-	e2e_loopback fec_recovery manifest_filename_jail prompt5_integration
+	e2e_loopback fec_recovery manifest_filename_jail many_chunks prompt5_integration
 
 .PHONY: help dev up down destroy ci ci-all ci-transport-integration ci-cli-daemon-smoke test-unit test-integration \
 	test-integration-sct-core bench netem-test transfer-test profile-quic-good-large clean-results
@@ -57,6 +57,7 @@ ci:
 	SC_TRANSPORT_ARTIFACT_DIR=results/cf-check \
 		cargo test --package sct-core --test completion_campaign completion_campaign_metrics -- --exact
 	cargo test --package sct-proto
+	bash scripts/ci-large-transfer.sh
 	@echo "ci: OK"
 
 ci-transport-integration:

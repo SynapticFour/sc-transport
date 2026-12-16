@@ -219,8 +219,10 @@ impl FileReceiver {
         let fec_group_count = total_chunks.div_ceil(manifest.data_shards.max(1));
         let expected_parity_streams = fec_group_count.saturating_mul(manifest.parity_shards);
         const EXTRA_STREAM_HEADROOM: usize = 256; // duplicates / speculative re-sends
+                                                  // Worst case per chunk: optimizer copy, scheduler copy on a second path, one NACK resend.
         let max_streams = total_chunks
-            .saturating_add(expected_parity_streams)
+            .saturating_mul(4)
+            .saturating_add(expected_parity_streams.saturating_mul(2))
             .saturating_add(EXTRA_STREAM_HEADROOM);
         let mut accepted_streams = 0usize;
         let max_parallel = self.config.max_parallel_chunks.max(1);
@@ -292,8 +294,29 @@ impl FileReceiver {
 
         out.flush().await?;
         drop(out);
-        let full_hash = hash_file_streaming(&temp_path).await?;
-        let complete: TransferComplete = read_framed(&mut ctrl_recv).await?;
+        drop(fec_groups);
+        // The sender announces completion only after its last stream. Redundant chunks (parity,
+        // duplicates) may still be waiting for stream or flow-control credit, so keep declining
+        // them, otherwise both sides wait for each other forever.
+        let (full_hash, complete) = {
+            let hash_and_complete = async {
+                let full_hash = hash_file_streaming(&temp_path).await?;
+                let complete: TransferComplete = read_framed(&mut ctrl_recv).await?;
+                anyhow::Ok((full_hash, complete))
+            };
+            let decline_redundant = async {
+                inflight.abort_all();
+                while let Ok(mut stream) = conn.accept_data_stream().await {
+                    let _ = stream.stop(0u32.into());
+                }
+                // Connection gone: let the control stream report it.
+                std::future::pending::<()>().await
+            };
+            tokio::select! {
+                done = hash_and_complete => done?,
+                () = decline_redundant => unreachable!("decline_redundant never finishes"),
+            }
+        };
         if complete.transfer_id != manifest.transfer_id {
             write_framed(
                 &mut ctrl_send,
@@ -400,6 +423,9 @@ async fn ingest_wire_frame(
             }
         }
         let g = desc.fec_group;
+        if fec_group_complete(g, manifest, received_chunks) {
+            return Ok(g);
+        }
         let group = fec_groups
             .entry(g)
             .or_insert_with(|| vec![None; manifest.data_shards + manifest.parity_shards]);
@@ -432,7 +458,10 @@ async fn ingest_wire_frame(
         let g = desc.fec_group;
         let base = g.saturating_mul(ds as u64);
         let slot = desc.index.saturating_sub(base) as usize;
-        if slot < manifest.data_shards {
+        if fec_group_complete(g, manifest, received_chunks) {
+            // Nothing left to recover; keeping the shards would hold the whole file in memory.
+            fec_groups.remove(&g);
+        } else if slot < manifest.data_shards {
             let group = fec_groups
                 .entry(g)
                 .or_insert_with(|| vec![None; manifest.data_shards + manifest.parity_shards]);
@@ -566,6 +595,13 @@ async fn persist_framed_chunk(
     }
     received_chunks.insert(desc.index);
     Ok(())
+}
+
+/// True once every data chunk of the group is on disk.
+fn fec_group_complete(g: u64, manifest: &TransferManifest, received: &HashSet<u64>) -> bool {
+    let ds = manifest.data_shards.max(1) as u64;
+    let first = g.saturating_mul(ds);
+    (first..first.saturating_add(ds).min(manifest.num_chunks)).all(|i| received.contains(&i))
 }
 
 /// Data-slot indices in `fec_group` that are absent on the wire and not yet persisted.

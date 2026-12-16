@@ -15,8 +15,10 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y curl build-essential pkg-config libssl-dev git iproute2 python3 jq
 # Some cloud kernels (Azure, GCP) ship sch_netem in linux-modules-extra; without it
-# `tc ... netem` fails. Others (Hetzner, generic) have it built in.
+# `tc ... netem` fails. Others (generic) have it built in.
 apt-get install -y "linux-modules-extra-$(uname -r)" || true
+# QUIC needs larger UDP buffers than the default ~200 kB; gone after a reboot.
+sysctl -qw net.core.rmem_max=33554432 net.core.wmem_max=33554432 || true
 modprobe sch_netem || echo "WARN: sch_netem not loadable; netem campaign will refuse to run"
 
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y

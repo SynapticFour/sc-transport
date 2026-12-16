@@ -33,6 +33,9 @@ jobs:
       - run: cargo test --package sct-core --test delta_transfer
       - run: cargo test --package sct-core --test transfer_smoke
       - run: cargo test --package sct-core --test manifest_filename_jail -- --test-threads=1
+      - run: cargo test --package sct-core --test many_chunks -- --test-threads=1
+      - name: 1 GiB loopback transfer (no hang, bounded memory)
+        run: bash scripts/ci-large-transfer.sh
       - run: cargo test --package sct-core --test e2e_loopback --features test-hooks
       - run: cargo test --package sct-proto
       - name: cf-check regression gate (p99 < 5ms)

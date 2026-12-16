@@ -81,6 +81,7 @@ async fn e2e_loopback_transfer_5pct_loss_multi_chunk() {
         let send_cfg = SenderConfig {
             chunk_size: CHUNK_SIZE,
             compression: CompressionType::None,
+            redundancy: true,
             ..Default::default()
         };
         let sender = FileSender::new(conn, send_cfg);
@@ -147,6 +148,7 @@ async fn e2e_loopback_fec_recovery() {
         let send_cfg = SenderConfig {
             chunk_size: CHUNK_SIZE,
             compression: CompressionType::None,
+            redundancy: true,
             ..Default::default()
         };
         let sender = FileSender::new(conn, send_cfg);
@@ -209,6 +211,7 @@ async fn loopback_with_duplication() {
         let send_cfg = SenderConfig {
             chunk_size: CHUNK_SIZE,
             compression: CompressionType::None,
+            redundancy: true,
             ..Default::default()
         };
         let sender = FileSender::new(conn, send_cfg);

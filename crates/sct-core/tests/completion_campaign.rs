@@ -51,7 +51,7 @@ fn packets() -> Vec<Packet> {
         .map(|i| Packet {
             id: PacketId(i),
             seq: i,
-            payload: vec![0_u8; 1536],
+            payload: vec![0_u8; 1536].into(),
             is_parity: false,
             meta: PacketMeta {
                 id: i,

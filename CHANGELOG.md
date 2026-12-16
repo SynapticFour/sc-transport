@@ -24,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `sct-core`: files from about 512 MiB hung forever at the end of the transfer.
+- `sct-core`: sender and receiver memory grew with the file size (2.5 GB for 1 GiB); now about 300 MB.
+- `sct-core`: the congestion controller overestimated bandwidth, dropped up to 70 % of its own
+  packets at the bottleneck and used most of a CPU core.
+- `sct-core`: a lost datagram could lose a small chunk.
+- `sct recv --daemon` no longer exits after one failed transfer.
+
 - `sc-transport-quic`: QUIC Datagram-Extension (RFC 9221) war nicht ausgehandelt
   weil `TransportConfig.datagram_receive_buffer_size` fehlte. Alle Datagram-Sends
   fielen auf SSE-Fallback zurück (200/200 Ereignisse). Behoben durch explizites
@@ -36,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `infra/bench`: compares `sct` with rsync and TCP between two hosts; emulated path without root.
+- `infra/vultr` and the *Vultr benchmark* workflow: servers created, measured and deleted in one run.
+
 - `.github/workflows/ci.yml`: automatische CI auf
   push/PR. Schützt gegen Rückfälle bei completion_first, parity_shards,
   und anderen mehrfach regredierten Fixes.
@@ -43,6 +53,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nach allen Korrekturen seit G (2026-03-23).
 
 ### Changed
+
+- Parity, duplicates and NACK resends are off by default (`--redundancy`). **Update sender and receiver
+  together**: an older sender reports an error when the new receiver declines leftover streams.
+- Hetzner scripts removed in favour of Vultr.
 
 - WAN-Test Infrastruktur von Oracle Cloud (unerreichbar) auf
   Fly.io (kostenlos, fra+iad) und AWS EC2 (Activate Credits)

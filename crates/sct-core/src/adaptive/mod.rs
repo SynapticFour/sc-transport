@@ -1,3 +1,5 @@
+use crate::sender::Backlog;
+use bytes::Bytes;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -37,7 +39,8 @@ pub struct PacketMeta {
 pub struct Packet {
     pub id: PacketId,
     pub seq: u64,
-    pub payload: Vec<u8>,
+    /// Shared buffer: packets are cloned by the optimizer, scheduler and FEC encoder.
+    pub payload: Bytes,
     pub is_parity: bool,
     pub meta: PacketMeta,
     pub fec_group: u64,
@@ -143,6 +146,7 @@ impl Default for PathStats {
 
 pub struct QuicStreamPath {
     tx: mpsc::UnboundedSender<Packet>,
+    backlog: Option<Arc<Backlog>>,
     stats: Arc<PathStats>,
 }
 
@@ -150,8 +154,14 @@ impl QuicStreamPath {
     pub fn new(tx: mpsc::UnboundedSender<Packet>) -> Self {
         Self {
             tx,
+            backlog: None,
             stats: Arc::new(PathStats::default()),
         }
+    }
+
+    pub(crate) fn with_backlog(mut self, backlog: Arc<Backlog>) -> Self {
+        self.backlog = Some(backlog);
+        self
     }
 
     pub fn update_stats(&self, rtt: Duration, bandwidth_bps: f64, loss_rate: f64) {
@@ -170,6 +180,9 @@ impl QuicStreamPath {
 
 impl TransportPath for QuicStreamPath {
     fn send(&mut self, packet: Packet) {
+        if let Some(backlog) = &self.backlog {
+            backlog.add(packet.payload.len());
+        }
         let _ = self.tx.send(packet);
     }
 
@@ -196,6 +209,7 @@ impl TransportPath for QuicStreamPath {
 
 pub struct QuicDatagramPath {
     tx: mpsc::UnboundedSender<Packet>,
+    backlog: Option<Arc<Backlog>>,
     stats: Arc<PathStats>,
 }
 
@@ -203,8 +217,14 @@ impl QuicDatagramPath {
     pub fn new(tx: mpsc::UnboundedSender<Packet>) -> Self {
         Self {
             tx,
+            backlog: None,
             stats: Arc::new(PathStats::default()),
         }
+    }
+
+    pub(crate) fn with_backlog(mut self, backlog: Arc<Backlog>) -> Self {
+        self.backlog = Some(backlog);
+        self
     }
 
     pub fn update_stats(&self, rtt: Duration, bandwidth_bps: f64, loss_rate: f64) {
@@ -223,6 +243,9 @@ impl QuicDatagramPath {
 
 impl TransportPath for QuicDatagramPath {
     fn send(&mut self, packet: Packet) {
+        if let Some(backlog) = &self.backlog {
+            backlog.add(packet.payload.len());
+        }
         let _ = self.tx.send(packet);
     }
 
@@ -724,7 +747,8 @@ impl FecEncoder {
         };
         let mut shards: Vec<Vec<u8>> = (0..n)
             .map(|i| {
-                let mut v = block[i].payload.clone();
+                let mut v = Vec::with_capacity(max_len);
+                v.extend_from_slice(&block[i].payload);
                 v.resize(max_len, 0);
                 v
             })
@@ -756,7 +780,7 @@ impl FecEncoder {
             out.push(Packet {
                 id: PacketId(u64::MAX - i as u64),
                 seq: seq_base.saturating_add(1 + i as u64),
-                payload: framed,
+                payload: framed.into(),
                 is_parity: true,
                 meta: PacketMeta {
                     id: u64::MAX - i as u64,
@@ -1420,7 +1444,8 @@ impl AutopilotRuntime {
                             0.0
                         };
                         let tail = optimization::remaining_data_shards(&block_snapshot) <= 2;
-                        let should_send_duplicate = decision.duplicate
+                        let should_send_duplicate = self.scheduler.duplicate_budget > 0
+                            && decision.duplicate
                             && (decision.panic_mode
                                 || u_dup > u_new
                                 || (tail && u_dup > u_new * 0.99));
@@ -1573,7 +1598,7 @@ impl AutopilotRuntime {
                 inflight_window.push_back(Packet {
                     id: pkt.id,
                     seq: pkt.seq,
-                    payload: Vec::new(),
+                    payload: Bytes::new(),
                     is_parity: pkt.is_parity,
                     meta: pkt.meta,
                     fec_group: pkt.fec_group,
@@ -1682,7 +1707,7 @@ mod tests {
         rb.ingest(Packet {
             id: PacketId(2),
             seq: 1,
-            payload: vec![2],
+            payload: vec![2].into(),
             is_parity: false,
             meta: PacketMeta {
                 id: 2,
@@ -1697,7 +1722,7 @@ mod tests {
         rb.ingest(Packet {
             id: PacketId(1),
             seq: 0,
-            payload: vec![1],
+            payload: vec![1].into(),
             is_parity: false,
             meta: PacketMeta {
                 id: 1,
@@ -1712,7 +1737,7 @@ mod tests {
         rb.ingest(Packet {
             id: PacketId(1),
             seq: 0,
-            payload: vec![9],
+            payload: vec![9].into(),
             is_parity: false,
             meta: PacketMeta {
                 id: 1,
@@ -1749,7 +1774,7 @@ mod tests {
         let p0 = Packet {
             id: PacketId(1),
             seq: 0,
-            payload: vec![0xAA, 0x11],
+            payload: vec![0xAA, 0x11].into(),
             is_parity: false,
             meta: PacketMeta {
                 id: 1,
@@ -1764,7 +1789,7 @@ mod tests {
         let p1 = Packet {
             id: PacketId(2),
             seq: 1,
-            payload: vec![0x55, 0x22],
+            payload: vec![0x55, 0x22].into(),
             is_parity: false,
             meta: PacketMeta {
                 id: 2,
@@ -1792,7 +1817,7 @@ mod tests {
         let p0 = Packet {
             id: PacketId(0),
             seq: 0,
-            payload: vec![0xAA, 0x11],
+            payload: vec![0xAA, 0x11].into(),
             is_parity: false,
             meta: PacketMeta {
                 id: 0,
@@ -1807,7 +1832,7 @@ mod tests {
         let p1 = Packet {
             id: PacketId(1),
             seq: 1,
-            payload: vec![0x55, 0x22],
+            payload: vec![0x55, 0x22].into(),
             is_parity: false,
             meta: PacketMeta {
                 id: 1,
@@ -1838,7 +1863,7 @@ mod tests {
         let mk = |seq: u64| Packet {
             id: PacketId(seq),
             seq,
-            payload: vec![seq as u8],
+            payload: vec![seq as u8].into(),
             is_parity: false,
             meta: PacketMeta {
                 id: seq,
@@ -1872,7 +1897,7 @@ mod tests {
         let mk = |seq: u64| Packet {
             id: PacketId(seq),
             seq,
-            payload: vec![seq as u8],
+            payload: vec![seq as u8].into(),
             is_parity: false,
             meta: PacketMeta {
                 id: seq,
@@ -1960,7 +1985,7 @@ mod tests {
         let pkt = Packet {
             id: PacketId(1),
             seq: 0,
-            payload: vec![0; 1500],
+            payload: vec![0; 1500].into(),
             is_parity: false,
             meta: PacketMeta {
                 id: 1,
