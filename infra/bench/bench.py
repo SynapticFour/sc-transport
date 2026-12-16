@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Compare sct with rsync and plain TCP between two Linux hosts you can reach over SSH.
+
+Runs on your machine or a CI runner and drives both hosts. Needs only Python 3.9+ and ssh/scp.
+
+  python3 infra/bench/bench.py --sender root@A --receiver root@B --build main
+  python3 infra/bench/bench.py --sender root@A --receiver root@B --binary target/release/sct
+
+The hosts need Debian/Ubuntu and root or passwordless sudo. Data flows sender -> receiver on
+UDP 9410 (sct), TCP 22 (rsync) and TCP+UDP 5201 (iperf3). If ufw is active, rules for the peer
+are added and removed again; a provider firewall you must open yourself.
+Results: results.csv, summary.md and environment.json in --out. They contain no IP addresses.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime
+import json
+import os
+import shlex
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+SCT_PORT = 9410
+IPERF_PORT = 5201
+DIR = "sct-bench"  # in the SSH user's home on both hosts
+KEY_MARK = "sct-bench-temporary"
+TOOLS = ("sct", "rsync", "tcp-cubic-1", "tcp-cubic-8", "tcp-bbr-1")
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+class Host:
+    def __init__(self, target, key, known_hosts):
+        if "@" not in target:
+            sys.exit(f"{target!r} must be user@address")
+        self.target = target
+        self.user, self.addr = target.split("@", 1)
+        self.opts = [
+            "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={known_hosts}",
+            "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=20", "-o", "BatchMode=yes",
+            "-o", "LogLevel=ERROR",
+        ]
+        if key:
+            self.opts += ["-i", key, "-o", "IdentitiesOnly=yes"]
+
+    def run(self, script, check=True, timeout=900):
+        """Runs a bash script on the host and returns its stdout."""
+        p = subprocess.run(
+            ["ssh", *self.opts, self.target, "bash -s"],
+            input="set -euo pipefail\n" + script, text=True, capture_output=True, timeout=timeout,
+        )
+        if check and p.returncode != 0:
+            raise RuntimeError(f"remote command failed ({p.returncode}): {p.stderr.strip()[-800:]}")
+        return p.stdout.strip()
+
+    def sudo(self, script, **kw):
+        if self.user == "root":
+            return self.run(script, **kw)
+        return self.run(f"sudo -n bash -c {shlex.quote('set -euo pipefail; ' + script)}", **kw)
+
+    def copy_to(self, local, remote):
+        subprocess.run(["scp", "-q", *self.opts, local, f"{self.target}:{remote}"], check=True)
+
+    def copy_from(self, remote, local):
+        subprocess.run(["scp", "-q", *self.opts, f"{self.target}:{remote}", local], check=True)
+
+    def wait_ssh(self, minutes=10):
+        end = time.time() + minutes * 60
+        while True:
+            try:
+                self.run("true", timeout=30)
+                return
+            except (RuntimeError, subprocess.TimeoutExpired) as err:
+                if time.time() > end:
+                    raise RuntimeError(f"no SSH access: {err}")
+                time.sleep(5)
+
+
+def prepare(host, peer):
+    """Packages, UDP buffers and BBR. The sysctls are gone after a reboot."""
+    host.sudo(
+        "command -v cloud-init >/dev/null && timeout 600 cloud-init status --wait >/dev/null 2>&1 || true; "
+        "export DEBIAN_FRONTEND=noninteractive; "
+        "command -v iperf3 >/dev/null && command -v rsync >/dev/null || { "
+        "apt-get -o DPkg::Lock::Timeout=600 update -qq; "
+        "apt-get -o DPkg::Lock::Timeout=600 install -y -qq iperf3 rsync iputils-ping >/dev/null; }; "
+        "sysctl -qw net.core.rmem_max=33554432 net.core.wmem_max=33554432 || true; "
+        "modprobe tcp_bbr 2>/dev/null || true; "
+        "if command -v ufw >/dev/null && ufw status | grep -q 'Status: active'; then "
+        f"ufw allow from {peer.addr} comment {KEY_MARK} >/dev/null; fi"
+    )
+    host.run(f"rm -rf ~/{DIR}; mkdir -p ~/{DIR}/in")
+
+
+def build_on(host, ref):
+    log(f"building sct at {ref} on the sender (about 10 minutes)")
+    host.sudo(
+        "export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=600 update -qq; "
+        "apt-get -o DPkg::Lock::Timeout=600 install -y -qq build-essential git curl pkg-config >/dev/null"
+    )
+    host.run(
+        "command -v ~/.cargo/bin/cargo >/dev/null || "
+        "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null 2>&1\n"
+        "[ -d ~/sct-src ] || git clone -q https://github.com/SynapticFour/sc-transport ~/sct-src\n"
+        f"cd ~/sct-src && git fetch -q origin && git checkout -q --detach {shlex.quote(ref)} 2>/dev/null "
+        f"|| git checkout -q --detach origin/{shlex.quote(ref)}\n"
+        "~/.cargo/bin/cargo build --release -q -p sct-cli",
+        timeout=3600,
+    )
+    commit = host.run("git -C ~/sct-src rev-parse HEAD")
+    local = os.path.join(tempfile.mkdtemp(), "sct")
+    host.copy_from("sct-src/target/release/sct", local)
+    return local, commit
+
+
+def timed(sender, command, timeout):
+    """Wall time in seconds of a command, measured on the sender."""
+    out = sender.run(
+        f"cd ~/{DIR}; s=$(date +%s%N); timeout {timeout} {command} >cmd.log 2>&1 "
+        "|| { echo \"exit $?: $(tail -c 300 cmd.log)\" >&2; exit 1; }; "
+        "echo $(( $(date +%s%N) - s ))",
+        timeout=timeout + 60,
+    )
+    return int(out.splitlines()[-1]) / 1e9
+
+
+def iperf(sender, receiver, extra):
+    out = sender.run(
+        f"timeout 60 iperf3 -J -c {receiver.addr} -p {IPERF_PORT} {extra}", check=False, timeout=90
+    )
+    try:
+        data = json.loads(out)
+    except ValueError:
+        raise RuntimeError("iperf3 gave no result")
+    if "error" in data:
+        raise RuntimeError(f"iperf3: {data['error']}")
+    return data["end"]
+
+
+def start_receiver(receiver):
+    receiver.run(
+        f"cd ~/{DIR}; pkill -f '[s]ct-bench/sct recv' || true; pkill -f '[i]perf3 -s -p {IPERF_PORT}' || true; sleep 0.3\n"
+        f"nohup ~/{DIR}/sct recv --port {SCT_PORT} --output-dir in --daemon >recv.log 2>&1 </dev/null &\n"
+        f"nohup iperf3 -s -p {IPERF_PORT} >iperf.log 2>&1 </dev/null &\n"
+        "sleep 1; pgrep -f '[s]ct-bench/sct recv' >/dev/null || { cat recv.log >&2; exit 1; }"
+    )
+
+
+def transfer(tool, sender, receiver, name, size_mb, digest, timeout):
+    if tool == "sct":
+        cmd = f"./sct send {name} sct://{receiver.addr}:{SCT_PORT} --compression none --quiet"
+    else:
+        cmd = (
+            "rsync --whole-file --inplace -e 'ssh -i ./key -o StrictHostKeyChecking=accept-new "
+            f"-o UserKnownHostsFile=./known -o BatchMode=yes' {name} {receiver.target}:{DIR}/in/{name}"
+        )
+    seconds = timed(sender, cmd, timeout)
+    got = receiver.run(f"cd ~/{DIR}/in; sha256sum {name} | cut -d' ' -f1; rm -f {name}")
+    if got != digest:
+        raise RuntimeError("content differs")
+    return size_mb * 8 / seconds
+
+
+def measure(args, sender, receiver, rows):
+    digests = {}
+    for size in args.sizes:
+        digests[size] = sender.run(
+            f"cd ~/{DIR}; head -c {size}000000 /dev/urandom > {size}mb.bin; "
+            f"sha256sum {size}mb.bin | cut -d' ' -f1"
+        )
+
+    def record(run, tool, size, fn):
+        try:
+            mbps, error = round(fn(), 1), ""
+        except (RuntimeError, subprocess.TimeoutExpired) as err:
+            mbps, error = "", str(err).replace("\n", " ")[-200:]
+            for host in (sender, receiver):
+                error = error.replace(host.addr, "HOST")
+            start_receiver(receiver)
+        rows.append({"run": run, "tool": tool, "size_mb": size, "mbit_s": mbps, "error": error})
+        log(f"run {run} {tool:12} {size:>5} MB  {mbps or 'FAILED ' + error}")
+
+    # Interleaved, so a change of the path during the test hits every tool alike.
+    for run in range(1, args.repeats + 1):
+        for size in args.sizes:
+            for tool in ("sct", "rsync"):
+                record(run, tool, size, lambda: transfer(
+                    tool, sender, receiver, f"{size}mb.bin", size, digests[size], args.timeout))
+        for tool, extra in (("tcp-cubic-1", "-C cubic"), ("tcp-cubic-8", "-C cubic -P 8"),
+                            ("tcp-bbr-1", "-C bbr")):
+            record(run, tool, 0, lambda: iperf(
+                sender, receiver, f"-t {args.seconds} {extra}")["sum_received"]["bits_per_second"] / 1e6)
+
+
+def path_facts(args, sender, receiver):
+    ping = sender.run(f"ping -q -c 20 -i 0.2 {receiver.addr} | tail -1", check=False)
+    facts = {"ping_avg_ms": ping.split("=")[1].split("/")[1] if "=" in ping else None}
+    try:
+        udp = iperf(sender, receiver, f"-u -b {args.udp_mbit}M -t 5")["sum"]
+        facts["udp_offered_mbit_s"] = args.udp_mbit
+        facts["udp_loss_percent"] = round(udp["lost_percent"], 2)
+    except (RuntimeError, KeyError) as err:
+        facts["udp_probe_error"] = str(err).replace(receiver.addr, "HOST")
+    return facts
+
+
+def summarize(rows, env):
+    cells = {}
+    for r in rows:
+        cells.setdefault((r["tool"], r["size_mb"]), []).append(r)
+    med = {
+        k: statistics.median([r["mbit_s"] for r in v if r["mbit_s"] != ""])
+        for k, v in cells.items() if any(r["mbit_s"] != "" for r in v)
+    }
+    lines = [
+        f"# sct benchmark: {env['sender_location']} -> {env['receiver_location']}", "",
+        f"{env['date_utc']}, commit `{env['commit'][:10]}`, {env['provider']}, "
+        f"ping {env['path'].get('ping_avg_ms') or '?'} ms, "
+        f"UDP loss at {env['path'].get('udp_offered_mbit_s', '?')} Mbit/s: "
+        f"{env['path'].get('udp_loss_percent', '?')} %", "",
+        "Median goodput. File transfers include connection setup, disk and checksums; "
+        "the TCP rows are iperf3 memory-to-memory and show what the path gives plain TCP.", "",
+        "| Tool | Size | Mbit/s | min-max | runs ok |", "|---|---|---|---|---|",
+    ]
+    for (tool, size), v in sorted(cells.items(), key=lambda kv: (kv[0][1] == 0, kv[0][1], TOOLS.index(kv[0][0]))):
+        ok = [r["mbit_s"] for r in v if r["mbit_s"] != ""]
+        shown = f"{med[(tool, size)]:.0f} | {min(ok):.0f}-{max(ok):.0f}" if ok else "failed | -"
+        lines.append(f"| {tool} | {f'{size} MB' if size else 'stream'} | {shown} | {len(ok)}/{len(v)} |")
+    lines.append("")
+    for size in sorted({s for _, s in cells if s}):
+        a, b = med.get(("sct", size)), med.get(("rsync", size))
+        if a and b:
+            lines.append(f"- {size} MB: sct reached {a / b:.1f}x the goodput of rsync over SSH.")
+    lines += ["", "Aspera was not measured. Do not quote these numbers as a comparison with it."]
+    return "\n".join(lines) + "\n"
+
+
+def cleanup(sender, receiver):
+    for host, peer in ((sender, receiver), (receiver, sender)):
+        try:
+            host.run(
+                f"pkill -f '[s]ct-bench/sct' || true; pkill -f '[i]perf3 -s -p {IPERF_PORT}' || true; "
+                f"rm -rf ~/{DIR}; "
+                f"if [ -f ~/.ssh/authorized_keys ]; then sed -i '/{KEY_MARK}$/d' ~/.ssh/authorized_keys; fi",
+                check=False, timeout=60)
+            host.sudo(f"if command -v ufw >/dev/null; then ufw delete allow from {peer.addr} >/dev/null 2>&1; fi",
+                      check=False, timeout=60)
+        except subprocess.TimeoutExpired:
+            log("cleanup on a host timed out")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--sender", required=True, help="user@address")
+    p.add_argument("--receiver", required=True, help="user@address")
+    p.add_argument("--key", help="SSH private key (default: your SSH agent)")
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--binary", help="Linux sct binary to install on both hosts")
+    src.add_argument("--build", metavar="REF", help="build this git ref on the sender instead")
+    p.add_argument("--commit", default="unknown", help="commit of --binary, for the report")
+    p.add_argument("--sizes", default="100,1000", help="file sizes in MB (default 100,1000)")
+    p.add_argument("--repeats", type=int, default=3)
+    p.add_argument("--seconds", type=int, default=10, help="length of each TCP test")
+    p.add_argument("--udp-mbit", type=int, default=300, help="rate of the 5 s UDP loss probe")
+    p.add_argument("--timeout", type=int, default=900, help="seconds per transfer")
+    p.add_argument("--out", default=None)
+    p.add_argument("--provider", default="own hosts")
+    p.add_argument("--sender-location", default="sender")
+    p.add_argument("--receiver-location", default="receiver")
+    args = p.parse_args()
+    args.sizes = [int(s) for s in args.sizes.split(",")]
+    out = args.out or f"wan-results/{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+    os.makedirs(out, exist_ok=True)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        sender = Host(args.sender, args.key, f"{tmp}/known_hosts")
+        receiver = Host(args.receiver, args.key, f"{tmp}/known_hosts")
+        rows = []
+        try:
+            for host, peer in ((sender, receiver), (receiver, sender)):
+                host.wait_ssh()
+                prepare(host, peer)
+            binary, commit = (args.binary, args.commit) if args.binary else build_on(sender, args.build)
+            for host in (sender, receiver):
+                host.copy_to(binary, f"{DIR}/sct")
+                host.run(f"chmod +x ~/{DIR}/sct && ~/{DIR}/sct --help >/dev/null")
+            # rsync needs sender -> receiver SSH: a key that exists only for this run.
+            pub = sender.run(f"cd ~/{DIR}; ssh-keygen -q -t ed25519 -N '' -C {KEY_MARK} -f key; cat key.pub")
+            receiver.run(
+                "mkdir -p ~/.ssh; chmod 700 ~/.ssh; touch ~/.ssh/authorized_keys; chmod 600 ~/.ssh/authorized_keys; "
+                f"echo {shlex.quote(pub)} >> ~/.ssh/authorized_keys")
+            start_receiver(receiver)
+            facts = "uname -r; nproc; awk '/MemTotal/{print int($2/1024)}' /proc/meminfo"
+            hosts = [dict(zip(("kernel", "cpus", "ram_mb"), h.run(facts).split())) for h in (sender, receiver)]
+            env = {
+                "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                "commit": commit, "provider": args.provider, "sender": hosts[0], "receiver": hosts[1],
+                "sender_location": args.sender_location, "receiver_location": args.receiver_location,
+                "sizes_mb": args.sizes, "repeats": args.repeats,
+                "path": path_facts(args, sender, receiver),
+            }
+            log(f"path: {env['path']}")
+            measure(args, sender, receiver, rows)
+        finally:
+            cleanup(sender, receiver)
+
+    with open(f"{out}/results.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["run", "tool", "size_mb", "mbit_s", "error"])
+        w.writeheader()
+        w.writerows(rows)
+    with open(f"{out}/environment.json", "w") as f:
+        json.dump(env, f, indent=2)
+    text = summarize(rows, env)
+    with open(f"{out}/summary.md", "w") as f:
+        f.write(text)
+    print("\n" + text)
+    log(f"results in {out}")
+    if not any(r["tool"] == "sct" and r["mbit_s"] != "" for r in rows):
+        sys.exit("no sct transfer succeeded")
+
+
+if __name__ == "__main__":
+    main()

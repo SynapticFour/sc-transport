@@ -46,7 +46,7 @@ This document applies to `sc-transport-datagrams` (v0.x only).
 
 ## Speculative Datagram Duplication
 
-`duplicate_budget` in `MultiPathScheduler` defaults to **4** (max. vier gleichzeitige Duplikate) in `send_adaptive`; override with **`SC_SCT_DUPLICATE_BUDGET`** (≥1) for experiments.
+Duplikate, Parität und NACK-Resends sind standardmäßig **aus** (`SenderConfig::redundancy`, `sct send --redundancy`). Eingeschaltet gilt: `duplicate_budget` in `MultiPathScheduler` defaults to **4** (max. vier gleichzeitige Duplikate) in `send_adaptive`; override with **`SC_SCT_DUPLICATE_BUDGET`** (≥1) for experiments.
 Der Receiver dedupliziert per Chunk-Index (`received_chunks.contains`); doppelte Streams werden konsumiert, nicht erneut persistiert.
 Auswirkung: Multipath-Redundanz unter Loss kann Latenz verbessern; Duplikate erhöhen Wire-Last bis zum Budget.
 

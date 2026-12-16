@@ -50,7 +50,7 @@ scientific data transfer foundations:
 
 Design philosophy:
 - Experimental SPARQ aims at Aspera-class WAN bulk over **IETF QUIC** (RFC 9000 streams + RFC 9221 datagrams), not FASP.
-- Scientific BBR, hybrid CC, RS FEC, and speculative stream+datagram scheduling are intentional research knobs.
+- Scientific BBR and hybrid scheduling are intentional research knobs. Reed-Solomon parity and duplicates are off by default (`sct send --redundancy`): on reliable QUIC streams they cost far more than they gain.
 - Keep control + data semantics explicit and observable in protocol types.
 
 Quick CLI examples:
@@ -78,12 +78,27 @@ make transfer-test PROFILE=toronto-auckland SIZE_GB=20
 
 For Linux and macOS network emulation playbooks (including a 20 GB Toronto<->Auckland example), see [`docs/NETWORK-EMULATION.md`](docs/NETWORK-EMULATION.md).
 
+### Requirements for `sct`
+
+Measured with 1-3 GiB files on 2 vCPU ([report](docs/RESULTS/2026-12-16-emulated-wan.md)):
+
+| | Sender | Receiver |
+|---|---|---|
+| RAM | about 300 MB | about 220 MB |
+| CPU | one core for roughly 800 Mbit/s | less than the sender |
+
+Memory does not grow with the file size. Building needs about 1 GB RAM; build elsewhere and copy the binary to small hosts. The receiver needs one open UDP port. On Linux raise `net.core.rmem_max` and `net.core.wmem_max` to 32 MiB for fast long-distance paths. Use the same `sct` version on both ends.
+
+### Is it faster than rsync?
+
+Measure it on your path: [`infra/bench/bench.py`](infra/bench/bench.py) for two hosts you have, [`infra/vultr`](infra/vultr/README.md) for servers created for the test. There is no measured comparison with Aspera yet.
+
 ## Continuous integration
 
 Primary gate: GitHub Actions [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (one job, `rust`, on every push/PR, or **Run workflow** manually).
 Additional workflows: `experimental.yml` (datagram benches, non-blocking), `codeql.yml`, `secret-scan.yml`, `dependency-review.yml`.
 
-Optional **real-WAN** benchmarks: AWS EC2 workflow [`wan-test.yml`](.github/workflows/wan-test.yml) (Activate Credits, scheduled Mondays) or local Fly.io script [`scripts/wan_test_flyio.sh`](scripts/wan_test_flyio.sh). No cloud account needed for normal CI. See [`docs/WAN-CLOUD-CI.md`](docs/WAN-CLOUD-CI.md).
+Optional **real-WAN** benchmarks: [`vultr-bench.yml`](.github/workflows/vultr-bench.yml) (recommended), AWS EC2 workflow [`wan-test.yml`](.github/workflows/wan-test.yml) (manual) or local Fly.io script [`scripts/wan_test_flyio.sh`](scripts/wan_test_flyio.sh). No cloud account needed for normal CI. See [`docs/WAN-CLOUD-CI.md`](docs/WAN-CLOUD-CI.md).
 
 | Part of the job | Local equivalent | What it runs |
 |-----------------|------------------|--------------|

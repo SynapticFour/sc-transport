@@ -9,6 +9,12 @@ Project-wide ADRs live in [`DECISIONS.md`](../DECISIONS.md) at the repo root.
 - **Consequences:** Kein Mutex auf dem Hot Path; begrenzte Queue = sichtbare Backpressure statt implizitem Blocking; klarere Ownership des Streams; Implementierung muss Shutdown (`Drop` / explizites Close), Flush-Intervall, und Koexistenz mit `send_events_batch` (bestehendes `finish_persistent_uni_stream`) sauber definieren.
 - **Tracking:** Umsetzung als **eigener PR** nach Abstimmung; bis dahin bleibt der Mutex-Pfad + Large-Frame-`open_uni()`-Bypass bestehen (`crates/sc-transport-quic`).
 
+### 2026-12 Redundanz standardmäßig aus
+
+**Entscheidung:** Parität, Duplikate und NACK-Resends nur noch mit `SenderConfig::redundancy` / `--redundancy`.
+**Grund:** QUIC-Streams sind zuverlässig. Eine 512-MB-Datei erzeugte 1659 MB auf der Leitung; auf einem emulierten Pfad (170 ms, 1 % Verlust) sinkt der Durchsatz mit Redundanz von 194 auf 84 Mbit/s.
+**Messung:** `docs/RESULTS/2026-12-16-emulated-wan.md`. Ersetzt den Default der folgenden Entscheidung.
+
 ### 2026-05 Speculative Duplication aktiviert
 
 **Entscheidung:** `duplicate_budget=4` mit Receiver-Dedup per Chunk-Index (kein Proto-Upgrade nötig).

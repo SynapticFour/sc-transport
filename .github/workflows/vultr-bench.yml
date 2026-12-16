@@ -1,0 +1,140 @@
+name: Vultr benchmark
+
+# Creates servers at Vultr, measures sct against rsync and TCP, and ALWAYS deletes the servers.
+# Start: Actions -> Vultr benchmark -> Run workflow, or push a branch bench/<name> whose
+# infra/vultr/bench.env holds the settings. Results: run summary, artifact, branch bench-results.
+# Needs the repository secret VULTR_API_KEY. Safety net: vultr-janitor.yml.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry-run creates nothing, campaign = kernel netem on one server"
+        type: choice
+        default: dry-run
+        options: [dry-run, wan, campaign]
+      from:
+        description: "Sender region"
+        default: fra
+      to:
+        description: "Receiver regions, comma separated (jnb, sgp, ewr, syd, sao, ...)"
+        default: jnb
+      sizes:
+        description: "File sizes in MB"
+        default: "100,1000"
+      repeats:
+        description: "Runs per test"
+        default: "3"
+      max_usd:
+        description: "Stop if the upper bound of the cost is higher"
+        default: "1"
+  push:
+    branches: ["bench/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vultr-bench
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p sct-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sct-linux-amd64
+          path: target/release/sct
+          retention-days: 7
+
+  bench:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+      RUN_TAG: run-gh${{ github.run_id }}-${{ github.run_attempt }}
+      SCT_REF: ${{ github.sha }}
+      SCT_BINARY: bin/sct
+      IN_MODE: ${{ inputs.mode }}
+      IN_FROM: ${{ inputs.from }}
+      IN_TO: ${{ inputs.to }}
+      IN_SIZES: ${{ inputs.sizes }}
+      IN_REPEATS: ${{ inputs.repeats }}
+      IN_MAX_USD: ${{ inputs.max_usd }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # hosts.sh checks that the commit is on GitHub
+      - uses: actions/download-artifact@v4
+        with:
+          name: sct-linux-amd64
+          path: bin
+      - name: Check secret
+        run: |
+          [ -n "$VULTR_API_KEY" ] || { echo "::error::Repository secret VULTR_API_KEY is missing, see infra/vultr/README.md"; exit 1; }
+      - name: Create servers, measure, delete servers
+        run: |
+          chmod +x bin/sct
+          set -a
+          . infra/vultr/bench.env
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            MODE="$IN_MODE" FROM="$IN_FROM" TO="$IN_TO" SIZES="$IN_SIZES" REPEATS="$IN_REPEATS" MAX_USD="$IN_MAX_USD"
+          fi
+          [ "$MODE" = campaign ] && TTL_HOURS=5
+          if [ "$MODE" = dry-run ]; then
+            MODE=wan bash infra/vultr/run.sh --dry-run | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            bash infra/vultr/run.sh
+          fi
+      - name: Delete servers if the step above was killed
+        if: always()
+        run: |
+          [ -n "$VULTR_API_KEY" ] || exit 0
+          echo "{\"run\": \"$RUN_TAG\"}" > state.json
+          python3 infra/vultr/vultr.py down --state state.json
+      - name: Summary
+        if: always()
+        run: find wan-results -name summary.md -exec cat {} + >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vultr-results-${{ github.run_id }}
+          path: wan-results/
+          if-no-files-found: ignore
+          retention-days: 90
+
+  publish:
+    needs: bench
+    if: always() && needs.bench.result != 'skipped' && inputs.mode != 'dry-run'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        id: results
+        continue-on-error: true
+        with:
+          name: vultr-results-${{ github.run_id }}
+          path: /tmp/results
+      - name: Commit results to the branch bench-results
+        if: steps.results.outcome == 'success'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git fetch -q origin bench-results; then
+            git checkout -q -B bench-results FETCH_HEAD
+          else
+            git checkout -q --orphan bench-results
+            git rm -rfq .
+            echo "Raw output of .github/workflows/vultr-bench.yml. Unreviewed; curated reports are in docs/RESULTS on main." > README.md
+          fi
+          cp -r /tmp/results/. .
+          git add -A
+          git commit -q -m "bench: run $GITHUB_RUN_ID at ${GITHUB_SHA:0:10}"
+          git push origin bench-results
