@@ -26,7 +26,7 @@ You do **not** need a commercial license if you:
 Commercial licenses are available per deployment or per organization.
 Contact us to discuss pricing based on your use case:
 
-**Email:** licensing@synapticfour.io
+**Email:** contact@synapticfour.com
 
 ## Open Source Future
 
