@@ -13,16 +13,23 @@ use crate::protocol::{
 use crate::transport::SctConnection;
 use anyhow::Result;
 use bytes::Bytes;
+use quinn::WriteError;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
-use tokio::sync::{mpsc, Mutex, Semaphore};
+use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 use tokio::task::JoinSet;
+
+/// Upper bound for chunk data prepared at once.
+const BATCH_BYTES: usize = 32 * 1024 * 1024;
+/// The next batch waits until no more than this is queued on the paths.
+const BACKLOG_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct FileSender {
     connection: SctConnection,
@@ -34,6 +41,10 @@ pub struct SenderConfig {
     pub max_parallel_chunks: usize,
     pub compression: CompressionType,
     pub require_final_ack: bool,
+    /// Research knob: Reed-Solomon parity, speculative duplicates and NACK resends on top of the
+    /// QUIC streams. The streams are already reliable, so this only trades bandwidth for tail
+    /// latency; it costs 25-50 % parity plus duplicates. Off for bulk transfers.
+    pub redundancy: bool,
     pub progress_callback: Option<Arc<dyn Fn(TransferProgress) + Send + Sync>>,
     pub prometheus: Option<Arc<SctMetrics>>,
 }
@@ -53,6 +64,7 @@ impl Default for SenderConfig {
             max_parallel_chunks: 16,
             compression: CompressionType::None,
             require_final_ack: true,
+            redundancy: false,
             progress_callback: None,
             prometheus: None,
         }
@@ -72,7 +84,7 @@ impl FileSender {
             4
         };
         let (_d, p_base) = compute_fec_ratio(loss_hint, 0.0);
-        let parity_shards = if data_shards == 0 {
+        let parity_shards = if !self.config.redundancy {
             0
         } else {
             (p_base + 1).min(data_shards / 2).max(p_base).max(1)
@@ -221,6 +233,8 @@ impl FileSender {
 
         let first_err: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
         let max_par = self.config.max_parallel_chunks.max(1);
+        let backlog = Arc::new(Backlog::default());
+        let stream_backlog = backlog.clone();
         let stream_err = first_err.clone();
         let stream_task = tokio::spawn(async move {
             pump_packets(
@@ -229,9 +243,11 @@ impl FileSender {
                 PathKind::Stream,
                 max_par,
                 stream_err,
+                stream_backlog,
             )
             .await;
         });
+        let dgram_backlog = backlog.clone();
         let dgram_err = first_err.clone();
         let dgram_task = tokio::spawn(async move {
             pump_packets(
@@ -240,17 +256,22 @@ impl FileSender {
                 PathKind::Datagram,
                 max_par,
                 dgram_err,
+                dgram_backlog,
             )
             .await;
         });
 
         // Receiver deduplicates by chunk index; caps concurrent speculative duplicates on the wire.
         // Default 4 after e2e dedup coverage (`e2e_loopback`, `transfer_smoke` duplicate_chunks).
-        let duplicate_budget = std::env::var("SC_SCT_DUPLICATE_BUDGET")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(4)
-            .max(1);
+        let duplicate_budget = if self.config.redundancy {
+            std::env::var("SC_SCT_DUPLICATE_BUDGET")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(4)
+                .max(1)
+        } else {
+            0
+        };
 
         let mut scheduler = MultiPathScheduler {
             paths: Vec::new(),
@@ -274,12 +295,12 @@ impl FileSender {
         // Beide Pfade sind immer aktiv. speculative_ratio bestimmt wie viele
         // Pakete dupliziert werden — startet bei 0.0 und wächst dynamisch
         // über estimate_unused_bandwidth / on_feedback_tick.
-        scheduler
-            .paths
-            .push(Box::new(QuicStreamPath::new(stream_tx)));
-        scheduler
-            .paths
-            .push(Box::new(QuicDatagramPath::new(dgram_tx)));
+        scheduler.paths.push(Box::new(
+            QuicStreamPath::new(stream_tx).with_backlog(backlog.clone()),
+        ));
+        scheduler.paths.push(Box::new(
+            QuicDatagramPath::new(dgram_tx).with_backlog(backlog.clone()),
+        ));
 
         let mut runtime = AutopilotRuntime {
             strategy: StrategyEngine::default(),
@@ -336,7 +357,10 @@ impl FileSender {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(64)
-            .max(1);
+            .max(1)
+            .min((BATCH_BYTES / self.config.chunk_size.max(1)).max(1))
+            // A FEC group must not be split across batches.
+            .next_multiple_of(manifest.data_shards.max(1));
         let start = Instant::now();
         let mut sent = 0_u64;
         let mut nack_retransmitted: HashSet<u64> = HashSet::new();
@@ -352,6 +376,7 @@ impl FileSender {
             self.emit_progress(sent, total_size, start);
             packets.push(self.make_data_packet(idx, payload, chunk_len, manifest, 100));
             if packets.len() >= batch_size {
+                backlog.wait_below(BACKLOG_BYTES).await;
                 self.flush_batch(
                     &mut runtime,
                     &mut packets,
@@ -419,17 +444,19 @@ impl FileSender {
     ) -> Result<()> {
         let rtt = self.connection.rtt();
         apply_feedback_if_present(runtime, feedback_state, rtt, manifest, parity_cap).await;
-        push_nack_retransmits(
-            self,
-            path,
-            manifest,
-            skip,
-            total_size,
-            feedback_state,
-            packets,
-            nack_retransmitted,
-        )
-        .await;
+        if self.config.redundancy {
+            push_nack_retransmits(
+                self,
+                path,
+                manifest,
+                skip,
+                total_size,
+                feedback_state,
+                packets,
+                nack_retransmitted,
+            )
+            .await;
+        }
         runtime
             .run_pipeline(std::mem::take(packets), parity_cap)
             .await;
@@ -459,7 +486,7 @@ impl FileSender {
         Packet {
             id: PacketId(idx),
             seq: idx,
-            payload,
+            payload: payload.into(),
             is_parity: false,
             meta: PacketMeta {
                 id: idx,
@@ -567,12 +594,44 @@ pub(crate) async fn hash_file_streaming(path: &Path) -> Result<[u8; 32]> {
     Ok(*hasher.finalize().as_bytes())
 }
 
+/// Payload bytes handed to the paths but not yet written. The path queues are unbounded, so
+/// without this limit a fast disk would load the whole file into memory.
+#[derive(Default)]
+pub(crate) struct Backlog {
+    bytes: AtomicUsize,
+    drained: Notify,
+}
+
+impl Backlog {
+    pub(crate) fn add(&self, n: usize) {
+        self.bytes.fetch_add(n, Ordering::AcqRel);
+    }
+
+    fn sub(&self, n: usize) {
+        self.bytes.fetch_sub(n, Ordering::AcqRel);
+        self.drained.notify_waiters();
+    }
+
+    async fn wait_below(&self, limit: usize) {
+        loop {
+            // Register before the check: a `sub` in between must not be missed.
+            let mut drained = std::pin::pin!(self.drained.notified());
+            drained.as_mut().enable();
+            if self.bytes.load(Ordering::Acquire) <= limit {
+                return;
+            }
+            drained.await;
+        }
+    }
+}
+
 async fn pump_packets(
     rx: &mut mpsc::UnboundedReceiver<Packet>,
     conn: SctConnection,
     kind: PathKind,
     max_parallel: usize,
     first_err: Arc<StdMutex<Option<String>>>,
+    backlog: Arc<Backlog>,
 ) {
     let sem = Arc::new(Semaphore::new(max_parallel.max(1)));
     let mut join = JoinSet::new();
@@ -583,8 +642,10 @@ async fn pump_packets(
         };
         let c = conn.clone();
         let err = first_err.clone();
+        let backlog = backlog.clone();
         join.spawn(async move {
             let _permit = permit;
+            let len = pkt.payload.len();
             if let Err(e) = write_packet_on_path(&c, pkt.payload, kind).await {
                 if let Ok(mut g) = err.lock() {
                     if g.is_none() {
@@ -592,26 +653,35 @@ async fn pump_packets(
                     }
                 }
             }
+            backlog.sub(len);
         });
+        // Reap finished sends so the set does not grow with the file.
+        while join.try_join_next().is_some() {}
     }
     while join.join_next().await.is_some() {}
 }
 
 async fn write_packet_on_path(
     connection: &SctConnection,
-    payload: Vec<u8>,
+    payload: Bytes,
     kind: PathKind,
 ) -> Result<()> {
     if kind == PathKind::Datagram {
         if let Some(cap) = connection.max_datagram_size() {
             if payload.len() <= cap {
-                return connection.send_datagram(Bytes::from(payload));
+                // A datagram can get lost and nobody resends it: it is only a fast extra copy,
+                // the stream below guarantees delivery.
+                connection.send_datagram(payload.clone())?;
             }
         }
     }
     let mut data = connection.open_data_stream().await?;
-    data.write_all(&payload).await?;
-    data.finish()?;
+    match data.write_all(&payload).await {
+        Ok(()) => data.finish()?,
+        // The receiver already has every chunk and declined this redundant one.
+        Err(WriteError::Stopped(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
     Ok(())
 }
 
@@ -630,7 +700,14 @@ async fn push_nack_retransmits(
     let Some(frame) = maybe_frame else {
         return;
     };
+    // The receiver also lists chunks that were never sent; those are not lost.
+    let Some(first_unsent) = packets.iter().map(|p| p.seq).min() else {
+        return;
+    };
     for &missing_idx in frame.missing_chunk_indices.iter().take(8) {
+        if missing_idx >= first_unsent {
+            continue;
+        }
         if skip.contains(&missing_idx) || nack_retransmitted.contains(&missing_idx) {
             continue;
         }

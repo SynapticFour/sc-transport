@@ -495,7 +495,7 @@ mod tests {
         let pkt = Packet {
             id: PacketId(1),
             seq: 0,
-            payload: vec![0; 1400],
+            payload: vec![0; 1400].into(),
             is_parity: false,
             meta: PacketMeta {
                 id: 1,
@@ -535,7 +535,7 @@ mod tests {
         let pkt = Packet {
             id: PacketId(2),
             seq: 0,
-            payload: vec![0; 1200],
+            payload: vec![0; 1200].into(),
             is_parity: false,
             meta: PacketMeta {
                 id: 2,

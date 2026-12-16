@@ -39,7 +39,7 @@ fn make_packets() -> Vec<Packet> {
         out.push(Packet {
             id: PacketId(i),
             seq: i,
-            payload: vec![0_u8; 1024],
+            payload: vec![0_u8; 1024].into(),
             is_parity: false,
             meta: PacketMeta {
                 id: i,
