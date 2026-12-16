@@ -1,9 +1,10 @@
 [package]
 name = "sct-core"
 version = "0.1.0"
-edition = "2021"
-license = "BUSL-1.1"
-license-file = "../../LICENSE"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "SPARQ core transport library."
 
 [features]

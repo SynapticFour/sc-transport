@@ -9,16 +9,17 @@ RATE_MBIT ?= 80
 DELAY_MS ?= 110
 LOSS ?= 0.008
 
-# Serial sct-core integration binaries (matches .github/workflows/ci.yml job `test`).
+# Serial sct-core integration binaries (matches .github/workflows/ci.yml).
 SCT_CORE_ITESTS := completion_campaign completion_first_ab delta_transfer transfer_smoke \
-	e2e_loopback fec_recovery prompt5_integration
+	e2e_loopback fec_recovery manifest_filename_jail prompt5_integration
 
-.PHONY: help up down destroy ci ci-all ci-transport-integration ci-cli-daemon-smoke test-unit test-integration \
+.PHONY: help dev up down destroy ci ci-all ci-transport-integration ci-cli-daemon-smoke test-unit test-integration \
 	test-integration-sct-core bench netem-test transfer-test profile-quic-good-large clean-results
 
 help:
 	@echo "sc-transport — Synaptic Four Core stack"
 	@echo ""
+	@echo "  make dev       Run sct-daemon locally without a token (development only)"
 	@echo "  make up        Start sct-daemon via Docker Compose"
 	@echo "  make down      Stop daemon; keep volumes"
 	@echo "  make destroy   Stop daemon; remove volumes"
@@ -28,7 +29,16 @@ help:
 	@echo ""
 	@echo "See docs/ECOSYSTEM.md and README.md for CLI examples."
 
+# No token needed: --dev only works on loopback. Files to send go into dev/data/outgoing.
+dev:
+	mkdir -p dev/data/outgoing dev/data/incoming
+	cargo build -p sct-daemon
+	cd dev && cargo run -q -p sct-daemon -- --dev
+
 up:
+	@[ -n "$$SCT_DAEMON_API_TOKEN" ] || grep -Eqs '^SCT_DAEMON_API_TOKEN=.+' .env \
+		|| grep -Eq '^[[:space:]]*api_token[[:space:]]*=[[:space:]]*"[^"]+"' sct.toml \
+		|| { echo 'No API token. Run: echo "SCT_DAEMON_API_TOKEN=$$(openssl rand -hex 32)" >> .env'; exit 1; }
 	docker compose up -d --build
 	@echo "sct-daemon: ports 7272 (transfer), 7273, 9090 (metrics)"
 
@@ -41,7 +51,7 @@ destroy:
 
 ci:
 	cargo fmt --all -- --check
-	cargo clippy -p sct-core -p sct-proto --all-targets --all-features -- -D warnings
+	cargo clippy --workspace --all-targets --all-features -- -D warnings
 	cargo test --package sct-core --lib
 	$(MAKE) test-integration
 	SC_TRANSPORT_ARTIFACT_DIR=results/cf-check \
@@ -55,7 +65,7 @@ ci-transport-integration:
 ci-cli-daemon-smoke:
 	bash scripts/ci-cli-daemon-smoke.sh
 
-# Alias for `make ci` (both GitHub Actions jobs).
+# Alias for `make ci`.
 ci-all: ci
 
 clean-results:

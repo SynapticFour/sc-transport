@@ -16,9 +16,10 @@ resolver = "2"
 [package]
 name = "sc-transport"
 version = "0.1.0"
-edition = "2021"
-license = "BUSL-1.1"
-license-file = "LICENSE"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "Independent telemetry transport layer for Synaptic Core"
 
 [features]
@@ -31,7 +32,6 @@ probe = ["dep:sc-transport-probe"]
 [workspace.package]
 edition = "2021"
 license = "BUSL-1.1"
-license-file = "LICENSE"
 authors = ["Synaptic Four"]
 repository = "https://github.com/SynapticFour/sc-transport"
 
