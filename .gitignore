@@ -1,9 +1,12 @@
 /target
+.env
 *.profraw
 *.gcda
 *.gcno
 *.jsonl
 /.sct-daemon/
+/dev/.sct-daemon/
+/dev/data/
 crates/sct-daemon/.sct-daemon/
 
 # Local matrix/benchmark script output (see results/README.md)

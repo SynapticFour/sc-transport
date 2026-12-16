@@ -1,8 +1,14 @@
-# Production Readiness Decision Record
+# Production Readiness Decision Record (withdrawn)
 
 Date: 2026-04-10  
 Project: `sc-transport`  
 Scope evaluated: Prompt 1-5 production-hard closeout (primary path)
+
+> **Withdrawn on 2026-12-16. Current decision: No-Go.** `sc-transport` has not been fully tested and is
+> not production ready. The kernel `tc netem` campaign in section A of the
+> [checklist](../PRODUCTION-READINESS-CHECKLIST.md) is still open, the 5% and 20% reports link no raw
+> output, and the approvals below were never signed. A new decision record is needed once the
+> checklist is complete. The text below is kept as history and no longer applies.
 
 ## Section Status (A-D)
 
@@ -32,7 +38,7 @@ Scope evaluated: Prompt 1-5 production-hard closeout (primary path)
 
 ## Decision
 
-Current decision: **Go (production-hard for primary path)**.
+Decision of 2026-04-10, withdrawn: ~~**Go (production-hard for primary path)**~~.
 
 The SSE/QUIC stream primary path is approved for production use under the current
 contract and validation envelope. Datagram remains explicitly experimental and is

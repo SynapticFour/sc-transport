@@ -25,13 +25,14 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy -p sct-core -p sct-proto --all-targets --all-features -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --package sct-core --lib
       - run: cargo test --package sct-core --test completion_campaign
       - run: cargo test --package sct-core --test completion_first_ab
       - run: cargo test --package sct-core --test fec_recovery
       - run: cargo test --package sct-core --test delta_transfer
       - run: cargo test --package sct-core --test transfer_smoke
+      - run: cargo test --package sct-core --test manifest_filename_jail -- --test-threads=1
       - run: cargo test --package sct-core --test e2e_loopback --features test-hooks
       - run: cargo test --package sct-proto
       - name: cf-check regression gate (p99 < 5ms)

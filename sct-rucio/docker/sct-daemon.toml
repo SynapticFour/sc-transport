@@ -3,6 +3,7 @@ listen_port = 9410
 api_port = 7273
 max_concurrent_transfers = 4
 output_base_dir = "/data/incoming"
+source_base_dir = "/transfer"
 
 [transfer]
 default_chunk_size_mb = 4

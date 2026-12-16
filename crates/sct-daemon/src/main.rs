@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
@@ -12,8 +12,7 @@ use sct_core::transport::{SctEndpoint, TransportConfig};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::net::IpAddr;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Component, Path as StdPath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +28,9 @@ struct SctConfig {
     auth: AuthConfig,
     metrics: MetricsConfig,
     logging: LoggingConfig,
+    /// Set only by the `--dev` flag, never by the config file.
+    #[serde(skip)]
+    dev_mode: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +39,20 @@ struct ServerConfig {
     api_port: u16,
     max_concurrent_transfers: usize,
     output_base_dir: String,
+    /// Local files may only be read (pushed or copied) from below this directory.
+    #[serde(default = "default_source_base_dir")]
+    source_base_dir: String,
+    /// Bind address of the REST and Prometheus listeners. `SCT_DAEMON_HTTP_BIND` overrides.
+    #[serde(default = "default_http_bind")]
+    http_bind: IpAddr,
+}
+
+fn default_source_base_dir() -> String {
+    "/data/outgoing".to_string()
+}
+
+fn default_http_bind() -> IpAddr {
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +91,8 @@ impl Default for SctConfig {
                 api_port: 7273,
                 max_concurrent_transfers: 4,
                 output_base_dir: "/data/incoming".to_string(),
+                source_base_dir: default_source_base_dir(),
+                http_bind: default_http_bind(),
             },
             transfer: TransferConfig {
                 default_chunk_size_mb: 4,
@@ -95,6 +113,7 @@ impl Default for SctConfig {
                 level: "info".to_string(),
                 format: "json".to_string(),
             },
+            dev_mode: false,
         }
     }
 }
@@ -186,7 +205,9 @@ struct TransferEventRecord {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cfg = load_config("sct.toml").unwrap_or_default();
+    let dev_mode = parse_dev_flag(std::env::args().skip(1))?;
+    let mut cfg = load_config("sct.toml")?;
+    cfg.dev_mode = dev_mode;
     let env_filter = tracing_subscriber::EnvFilter::new(cfg.logging.level.clone());
     if cfg.logging.format.eq_ignore_ascii_case("json") {
         tracing_subscriber::fmt()
@@ -195,6 +216,13 @@ async fn main() -> Result<()> {
             .init();
     } else {
         tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    }
+
+    let http_bind = effective_http_bind(&cfg)?;
+    let has_token = effective_api_token(&cfg).is_some();
+    check_api_access(has_token, cfg.dev_mode, http_bind)?;
+    if !has_token {
+        tracing::warn!("DEV MODE: the REST API on {http_bind} accepts requests without a token");
     }
 
     let state = AppState {
@@ -218,22 +246,81 @@ async fn main() -> Result<()> {
                 .route("/metrics", get(metrics))
                 .route("/v1/metrics", get(metrics))
                 .with_state(metrics_state);
-            let addr = SocketAddr::from(([0, 0, 0, 0], prom_port));
-            if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
-                let _ = axum::serve(listener, app).await;
+            let addr = SocketAddr::new(http_bind, prom_port);
+            match tokio::net::TcpListener::bind(addr).await {
+                Ok(listener) => {
+                    let _ = axum::serve(listener, app).await;
+                }
+                Err(err) => tracing::error!(%addr, %err, "metrics listener failed to bind"),
             }
         });
     }
     let app = build_router(state);
-    let addr = SocketAddr::from(([0, 0, 0, 0], cfg.server.api_port));
+    let addr = SocketAddr::new(http_bind, cfg.server.api_port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
 }
 
+fn parse_dev_flag(args: impl Iterator<Item = String>) -> Result<bool> {
+    let mut dev = false;
+    for arg in args {
+        match arg.as_str() {
+            "--dev" => dev = true,
+            other => anyhow::bail!("unknown argument {other:?} (supported: --dev)"),
+        }
+    }
+    Ok(dev)
+}
+
+/// Without a token the API only opens in dev mode, and then only on loopback.
+fn check_api_access(has_token: bool, dev_mode: bool, http_bind: IpAddr) -> Result<()> {
+    if has_token {
+        return Ok(());
+    }
+    if !dev_mode {
+        anyhow::bail!(
+            "no API token configured: set SCT_DAEMON_API_TOKEN or auth.api_token in sct.toml \
+             (for local development only: --dev)"
+        );
+    }
+    if !http_bind.is_loopback() {
+        anyhow::bail!("--dev without a token requires a loopback http_bind, got {http_bind}");
+    }
+    Ok(())
+}
+
+/// A web page can point its own host name at 127.0.0.1 (DNS rebinding) and then call the
+/// tokenless API from the browser. Such requests carry the page's host name.
+fn has_loopback_host(req: &Request) -> bool {
+    req.headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<axum::http::uri::Authority>().ok())
+        .is_some_and(|a| {
+            let host = a.host().trim_start_matches('[').trim_end_matches(']');
+            host.eq_ignore_ascii_case("localhost")
+                || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        })
+}
+
+/// A missing file means defaults. An unreadable or invalid file is an error, so that a typo
+/// cannot silently replace the operator's settings.
 fn load_config(path: &str) -> Result<SctConfig> {
-    let raw = std::fs::read_to_string(path)?;
-    Ok(toml::from_str(&raw)?)
+    match std::fs::read_to_string(path) {
+        Ok(raw) => toml::from_str(&raw).with_context(|| format!("invalid config {path}")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(SctConfig::default()),
+        Err(err) => Err(err).with_context(|| format!("cannot read config {path}")),
+    }
+}
+
+fn effective_http_bind(cfg: &SctConfig) -> Result<IpAddr> {
+    match std::env::var("SCT_DAEMON_HTTP_BIND") {
+        Ok(v) if !v.is_empty() => v
+            .parse()
+            .with_context(|| format!("invalid SCT_DAEMON_HTTP_BIND {v:?}")),
+        _ => Ok(cfg.server.http_bind),
+    }
 }
 
 fn default_state_path() -> PathBuf {
@@ -303,7 +390,21 @@ async fn load_records_into_state(state: &AppState) -> Result<()> {
     Ok(())
 }
 
-async fn persist_records(state: &AppState) -> Result<()> {
+/// Persistence must not abort a transfer, but losing it must be visible to the operator.
+async fn persist_records(state: &AppState) {
+    if let Err(err) = try_persist_records(state).await {
+        tracing::error!(%err, path = %state.state_path.display(), "cannot persist transfer snapshot");
+    }
+}
+
+async fn append_event(state: &AppState, event: TransferEventRecord) {
+    let (transfer_id, kind) = (event.transfer_id, event.kind.clone());
+    if let Err(err) = try_append_event(state, event).await {
+        tracing::error!(%err, %transfer_id, kind, "cannot append transfer event");
+    }
+}
+
+async fn try_persist_records(state: &AppState) -> Result<()> {
     let list: Vec<TransferRecord> = state.records.lock().await.values().cloned().collect();
     let raw = serde_json::to_vec_pretty(&list)?;
     if let Some(parent) = state.state_path.parent() {
@@ -349,7 +450,7 @@ fn apply_event(rec: &mut TransferRecord, event: &TransferEventRecord) {
     rec.updated_at_unix_ms = event.ts_unix_ms;
 }
 
-async fn append_event(state: &AppState, event: TransferEventRecord) -> Result<()> {
+async fn try_append_event(state: &AppState, event: TransferEventRecord) -> Result<()> {
     if let Some(parent) = state.events_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -402,14 +503,19 @@ async fn require_api_token(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let Some(expected) = effective_api_token(&state.cfg) else {
-        return Ok(next.run(req).await);
+        // main() only starts without a token in dev mode; stay closed if that is ever bypassed.
+        if state.cfg.dev_mode && has_loopback_host(&req) {
+            return Ok(next.run(req).await);
+        }
+        return Err(StatusCode::UNAUTHORIZED);
     };
     let authorized = req
         .headers()
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .is_some_and(|got| got == expected);
+        // blake3::Hash compares in constant time, so timing does not leak the token.
+        .is_some_and(|got| blake3::hash(got.as_bytes()) == blake3::hash(expected.as_bytes()));
     if authorized {
         Ok(next.run(req).await)
     } else {
@@ -465,7 +571,7 @@ async fn submit_transfer(
         state.cancels.lock().await.insert(transfer_id, tx);
     }
     enqueue_transfer(&state, transfer_id, priority).await;
-    let _ = append_event(
+    append_event(
         &state,
         TransferEventRecord {
             ts_unix_ms: now_unix_ms(),
@@ -483,7 +589,7 @@ async fn submit_transfer(
         },
     )
     .await;
-    let _ = persist_records(&state).await;
+    persist_records(&state).await;
     (
         StatusCode::ACCEPTED,
         Json(SubmitTransferResponse {
@@ -519,7 +625,7 @@ async fn cancel_transfer(
     if let Some(tx) = state.cancels.lock().await.get(&id) {
         let _ = tx.send(true);
     }
-    let _ = append_event(
+    append_event(
         &state,
         TransferEventRecord {
             ts_unix_ms: now_unix_ms(),
@@ -537,7 +643,7 @@ async fn cancel_transfer(
         },
     )
     .await;
-    let _ = persist_records(&state).await;
+    persist_records(&state).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -560,7 +666,7 @@ async fn update_priority(
     if should_enqueue {
         enqueue_transfer(&state, id, new_priority).await;
     }
-    let _ = append_event(
+    append_event(
         &state,
         TransferEventRecord {
             ts_unix_ms: now_unix_ms(),
@@ -578,7 +684,7 @@ async fn update_priority(
         },
     )
     .await;
-    let _ = persist_records(&state).await;
+    persist_records(&state).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -664,7 +770,7 @@ fn spawn_scheduler(state: AppState) {
                         rec.updated_at_unix_ms = now_unix_ms();
                     }
                 }
-                let _ = append_event(
+                append_event(
                     &state_clone,
                     TransferEventRecord {
                         ts_unix_ms: now_unix_ms(),
@@ -682,7 +788,7 @@ fn spawn_scheduler(state: AppState) {
                     },
                 )
                 .await;
-                let _ = persist_records(&state_clone).await;
+                persist_records(&state_clone).await;
                 let mut cancel_rx = {
                     let mut g = state_clone.cancels.lock().await;
                     match g.get(&transfer_id) {
@@ -705,7 +811,7 @@ fn spawn_scheduler(state: AppState) {
                         rec.error = Some(err.to_string());
                         rec.updated_at_unix_ms = now_unix_ms();
                     }
-                    let _ = append_event(
+                    append_event(
                         &state_clone,
                         TransferEventRecord {
                             ts_unix_ms: now_unix_ms(),
@@ -724,7 +830,7 @@ fn spawn_scheduler(state: AppState) {
                     )
                     .await;
                 }
-                let _ = persist_records(&state_clone).await;
+                persist_records(&state_clone).await;
             });
         }
     });
@@ -743,7 +849,7 @@ async fn run_transfer_job(state: &AppState, transfer_id: Uuid) -> Result<()> {
     }
 
     if rec.destination.starts_with("sct://") {
-        let src = local_source_path(&rec.source);
+        let src = resolve_source(&state.cfg, &rec.source)?;
         let parsed = parse_sct_endpoint(&rec.destination)?;
         let total = tokio::fs::metadata(&src).await?.len();
         {
@@ -783,7 +889,7 @@ async fn run_transfer_job(state: &AppState, transfer_id: Uuid) -> Result<()> {
                             item.throughput_mbps = p.throughput_mbps;
                             item.updated_at_unix_ms = now_unix_ms();
                         }
-                        let _ = append_event(
+                        append_event(
                             &state_for_progress,
                             TransferEventRecord {
                                 ts_unix_ms: now_unix_ms(),
@@ -838,7 +944,7 @@ async fn run_transfer_job(state: &AppState, transfer_id: Uuid) -> Result<()> {
             item.progress_pct = 100.0;
             item.updated_at_unix_ms = now_unix_ms();
         }
-        let _ = append_event(
+        append_event(
             state,
             TransferEventRecord {
                 ts_unix_ms: now_unix_ms(),
@@ -856,8 +962,8 @@ async fn run_transfer_job(state: &AppState, transfer_id: Uuid) -> Result<()> {
             },
         )
         .await;
-    } else if rec.source.starts_with("file://") || PathBuf::from(&rec.source).is_file() {
-        let src = PathBuf::from(rec.source.trim_start_matches("file://"));
+    } else {
+        let src = resolve_source(&state.cfg, &rec.source)?;
         let dst = resolve_destination(&state.cfg, &rec.destination, &src)?;
         if let Some(parent) = dst.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -907,8 +1013,6 @@ async fn run_transfer_job(state: &AppState, transfer_id: Uuid) -> Result<()> {
             }
         }
         writer.flush().await?;
-    } else {
-        anyhow::bail!("unsupported source scheme: {}", rec.source);
     }
 
     let mut records = state.records.lock().await;
@@ -920,7 +1024,7 @@ async fn run_transfer_job(state: &AppState, transfer_id: Uuid) -> Result<()> {
             item.updated_at_unix_ms = now_unix_ms();
         }
     }
-    let _ = append_event(
+    append_event(
         state,
         TransferEventRecord {
             ts_unix_ms: now_unix_ms(),
@@ -941,12 +1045,21 @@ async fn run_transfer_job(state: &AppState, transfer_id: Uuid) -> Result<()> {
     Ok(())
 }
 
-fn local_source_path(source: &str) -> PathBuf {
-    if source.starts_with("file://") {
-        PathBuf::from(source.trim_start_matches("file://"))
-    } else {
-        PathBuf::from(source)
+/// Resolves a local source to a regular file below `server.source_base_dir`. Symlinks are
+/// followed before the check, so a link inside the directory cannot point out of it.
+fn resolve_source(cfg: &SctConfig, source: &str) -> Result<PathBuf> {
+    let path = source.strip_prefix("file://").unwrap_or(source);
+    if path.contains("://") {
+        anyhow::bail!("unsupported source scheme: {source}");
     }
+    let base = &cfg.server.source_base_dir;
+    let base_canon = std::fs::canonicalize(base)
+        .with_context(|| format!("server.source_base_dir {base:?} is not accessible"))?;
+    // One message for "missing" and "outside": the API must not reveal which files exist.
+    std::fs::canonicalize(base_canon.join(path))
+        .ok()
+        .filter(|p| p.starts_with(&base_canon) && p.is_file())
+        .ok_or_else(|| anyhow::anyhow!("source is not a file below server.source_base_dir"))
 }
 
 fn parse_compression(value: &str) -> CompressionType {
@@ -987,10 +1100,25 @@ fn jail_under_base(base: &str, user_path: &str) -> Result<PathBuf> {
         anyhow::bail!("destination escapes output_base_dir");
     }
     let joined = base_canon.join(rel);
-    if !joined.starts_with(&base_canon) {
-        anyhow::bail!("destination escapes output_base_dir");
-    }
+    reject_symlink_escape(&base_canon, &joined)?;
     Ok(joined)
+}
+
+/// The lexical check cannot see symlinks. Every existing component below `base_canon` must
+/// still resolve to a location inside it; a dangling link is rejected as well.
+fn reject_symlink_escape(base_canon: &StdPath, path: &StdPath) -> Result<()> {
+    let mut existing: Vec<&StdPath> = path
+        .ancestors()
+        .take_while(|p| *p != base_canon)
+        .filter(|p| p.symlink_metadata().is_ok())
+        .collect();
+    existing.reverse();
+    for p in existing {
+        if !std::fs::canonicalize(p).is_ok_and(|real| real.starts_with(base_canon)) {
+            anyhow::bail!("destination escapes output_base_dir");
+        }
+    }
+    Ok(())
 }
 
 fn resolve_destination(cfg: &SctConfig, destination: &str, src: &StdPath) -> Result<PathBuf> {
@@ -1000,6 +1128,8 @@ fn resolve_destination(cfg: &SctConfig, destination: &str, src: &StdPath) -> Res
             .file_name()
             .ok_or_else(|| anyhow::anyhow!("source path has no file name"))?;
         dst = dst.join(file_name);
+        let base_canon = std::fs::canonicalize(&cfg.server.output_base_dir)?;
+        reject_symlink_escape(&base_canon, &dst)?;
     }
     Ok(dst)
 }
@@ -1019,8 +1149,15 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tower::util::ServiceExt;
 
+    const TEST_TOKEN: &str = "test-token";
+
+    fn bearer() -> String {
+        format!("Bearer {TEST_TOKEN}")
+    }
+
     fn test_state() -> AppState {
-        let cfg = SctConfig::default();
+        let mut cfg = SctConfig::default();
+        cfg.auth.api_token = TEST_TOKEN.to_string();
         let temp = tempdir().expect("tempdir");
         AppState {
             semaphore: Arc::new(Semaphore::new(1)),
@@ -1042,6 +1179,7 @@ mod tests {
             .method(Method::POST)
             .uri("/v1/transfer")
             .header("content-type", "application/json")
+            .header("authorization", bearer())
             .body(Body::from(
                 r#"{"source":"sct://a:1/file","destination":"/tmp","priority":1}"#,
             ))
@@ -1316,6 +1454,7 @@ mod tests {
             .method(Method::PATCH)
             .uri(format!("/v1/transfer/{id1}"))
             .header("content-type", "application/json")
+            .header("authorization", bearer())
             .body(Body::from(r#"{"priority":1}"#))
             .expect("patch req");
         let resp = app.oneshot(req).await.expect("patch resp");
@@ -1509,5 +1648,171 @@ mod tests {
         assert_eq!(rec.status, TransferStatus::Completed);
         assert_eq!(rec.bytes_transferred, 100);
         assert_eq!(rec.progress_pct, 100.0);
+    }
+
+    async fn submit_push(app: Router, source: &StdPath, auth: Option<&str>) -> StatusCode {
+        let body = serde_json::json!({
+            "source": format!("file://{}", source.display()),
+            "destination": "sct://127.0.0.1:9",
+            "priority": 5
+        });
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/transfer")
+            .header("content-type", "application/json");
+        if let Some(auth) = auth {
+            req = req.header("authorization", auth);
+        }
+        let req = req.body(Body::from(body.to_string())).expect("req");
+        app.oneshot(req).await.expect("resp").status()
+    }
+
+    #[tokio::test]
+    async fn push_without_valid_token_is_rejected_and_not_queued() {
+        let file = StdPath::new("/etc/hostname");
+        for auth in [
+            None,
+            Some("Bearer wrong"),
+            Some("Bearer "),
+            Some(TEST_TOKEN),
+        ] {
+            let state = test_state();
+            let status = submit_push(build_router(state.clone()), file, auth).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{auth:?}");
+            assert!(state.records.lock().await.is_empty());
+            assert!(state.queue.lock().await.is_empty());
+        }
+        let status = submit_push(build_router(test_state()), file, Some(&bearer())).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn api_stays_closed_when_no_token_is_configured() {
+        let mut state = test_state();
+        state.cfg.auth.api_token.clear();
+        for auth in [None, Some("Bearer ")] {
+            let app = build_router(state.clone());
+            let status = submit_push(app, StdPath::new("/etc/hostname"), auth).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    #[test]
+    fn tokenless_start_needs_dev_flag_and_loopback() {
+        let local: IpAddr = "127.0.0.1".parse().expect("ip");
+        let any: IpAddr = "0.0.0.0".parse().expect("ip");
+        assert!(check_api_access(true, false, any).is_ok());
+        assert!(check_api_access(false, true, local).is_ok());
+        assert!(check_api_access(false, false, local).is_err());
+        assert!(check_api_access(false, true, any).is_err());
+
+        let args = |a: &[&str]| parse_dev_flag(a.iter().map(|s| s.to_string()));
+        assert!(!args(&[]).expect("none"));
+        assert!(args(&["--dev"]).expect("dev"));
+        assert!(args(&["--dve"]).is_err());
+        // The config file cannot switch dev mode on.
+        let raw = format!("dev_mode = true\n{}", include_str!("../../../sct.toml"));
+        assert!(!toml::from_str::<SctConfig>(&raw).is_ok_and(|c| c.dev_mode));
+    }
+
+    #[tokio::test]
+    async fn dev_mode_opens_the_api_for_local_callers_only() {
+        async fn list(state: &AppState, host: &str) -> StatusCode {
+            let req = Request::builder()
+                .uri("/v1/transfers")
+                .header("host", host)
+                .body(Body::empty())
+                .expect("req");
+            let resp = build_router(state.clone()).oneshot(req).await;
+            resp.expect("resp").status()
+        }
+        let mut state = test_state();
+        state.cfg.dev_mode = true;
+        // A configured token stays mandatory, even with --dev.
+        assert_eq!(list(&state, "localhost").await, StatusCode::UNAUTHORIZED);
+
+        state.cfg.auth.api_token.clear();
+        for host in ["localhost:7273", "127.0.0.1:7273", "[::1]:7273"] {
+            assert_eq!(list(&state, host).await, StatusCode::OK, "{host}");
+        }
+        for host in ["evil.example:7273", "localhost.evil.example", "10.0.0.5"] {
+            assert_eq!(list(&state, host).await, StatusCode::UNAUTHORIZED, "{host}");
+        }
+    }
+
+    #[test]
+    fn http_listeners_default_to_loopback() {
+        assert!(SctConfig::default().server.http_bind.is_loopback());
+        let shipped: SctConfig = toml::from_str(include_str!("../../../sct.toml")).expect("toml");
+        assert!(shipped.server.http_bind.is_loopback());
+    }
+
+    #[test]
+    fn invalid_config_is_an_error_but_missing_config_is_not() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("sct.toml");
+        let path = path.to_str().expect("utf8");
+        assert!(load_config(path).is_ok());
+        std::fs::write(path, "[server]\nlisten_port = \"oops\"").expect("write");
+        assert!(load_config(path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_is_jailed_including_symlinks() {
+        let temp = tempdir().expect("tempdir");
+        let base = temp.path().join("outgoing");
+        std::fs::create_dir(&base).expect("mkdir");
+        let secret = temp.path().join("secret");
+        std::fs::write(&secret, b"s").expect("secret");
+        std::fs::write(base.join("ok.bin"), b"o").expect("ok");
+        std::os::unix::fs::symlink(&secret, base.join("link")).expect("symlink");
+        let mut cfg = SctConfig::default();
+        cfg.server.source_base_dir = base.to_string_lossy().to_string();
+
+        let ok = base.join("ok.bin");
+        let canon = std::fs::canonicalize(&ok).expect("canon");
+        for source in [
+            "ok.bin".to_string(),
+            ok.display().to_string(),
+            format!("file://{}", ok.display()),
+        ] {
+            assert_eq!(resolve_source(&cfg, &source).expect("inside"), canon);
+        }
+        for source in [
+            secret.display().to_string(),
+            format!("file://{}", secret.display()),
+            "../secret".to_string(),
+            "link".to_string(),
+            "missing".to_string(),
+            "http://example.org/x".to_string(),
+        ] {
+            assert!(resolve_source(&cfg, &source).is_err(), "{source}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destination_symlinks_cannot_escape() {
+        use std::os::unix::fs::symlink;
+        let temp = tempdir().expect("tempdir");
+        let base = temp.path().join("incoming");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(base.join("real")).expect("mkdir");
+        std::fs::create_dir(&outside).expect("mkdir");
+        symlink(&outside, base.join("out")).expect("symlink");
+        symlink(outside.join("new"), base.join("dangling")).expect("symlink");
+        symlink(base.join("real"), base.join("inner")).expect("symlink");
+        symlink(outside.join("f"), base.join("real/src.bin")).expect("symlink");
+        let mut cfg = SctConfig::default();
+        cfg.server.output_base_dir = base.to_string_lossy().to_string();
+        let src = StdPath::new("src.bin");
+
+        for bad in ["out", "out/x", "out/a/b", "dangling", "real/", "../x"] {
+            assert!(resolve_destination(&cfg, bad, src).is_err(), "{bad}");
+        }
+        for good in ["new/deep/file", "inner/other", "real/other"] {
+            assert!(resolve_destination(&cfg, good, src).is_ok(), "{good}");
+        }
     }
 }

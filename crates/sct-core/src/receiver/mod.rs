@@ -9,7 +9,8 @@ use anyhow::Result;
 use reed_solomon_erasure::galois_8::ReedSolomon;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::SeekFrom;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -62,6 +63,28 @@ fn simulated_lost_chunks_from_env() -> HashSet<u64> {
     HashSet::new()
 }
 
+/// Returning from `accept_transfer` drops the connection, which discards unsent stream data.
+/// Wait until the peer has acknowledged our last message, so it is not lost.
+async fn flush_before_close(stream: &mut quinn::SendStream) {
+    if stream.finish().is_ok() {
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.stopped()).await;
+    }
+}
+
+/// The sender picks the filename and is not authenticated, so it must be one plain path
+/// component. Anything else could place the output outside `output_dir`.
+fn check_manifest_filename(name: &str) -> Result<()> {
+    let mut components = Path::new(name).components();
+    let plain = matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(c)), None) if c == name
+    );
+    if !plain || name.contains(['/', '\\', '\0']) {
+        anyhow::bail!("manifest filename is not a plain file name: {name:?}");
+    }
+    Ok(())
+}
+
 impl FileReceiver {
     pub fn new(endpoint: SctEndpoint, output_dir: PathBuf, config: ReceiverConfig) -> Self {
         Self {
@@ -79,6 +102,22 @@ impl FileReceiver {
             .ok_or_else(|| anyhow::anyhow!("no incoming connection"))??;
         let (mut ctrl_send, mut ctrl_recv) = conn.accept_control_stream().await?;
         let manifest: TransferManifest = read_framed(&mut ctrl_recv).await?;
+
+        if let Err(err) = check_manifest_filename(&manifest.filename) {
+            // Best effort: tell the sender why before the connection drops.
+            let _ = write_framed(
+                &mut ctrl_send,
+                &ManifestAck {
+                    accepted: false,
+                    message: Some(err.to_string()),
+                    received_chunks: vec![],
+                    chunk_hashes: vec![],
+                },
+            )
+            .await;
+            flush_before_close(&mut ctrl_send).await;
+            return Err(err);
+        }
 
         let fec_rs = if manifest.parity_shards > 0 && manifest.data_shards > 0 {
             Some(
@@ -264,6 +303,7 @@ impl FileReceiver {
                 },
             )
             .await?;
+            flush_before_close(&mut ctrl_send).await;
             return Err(anyhow::anyhow!("transfer id mismatch"));
         }
         if self.config.verify_checksums && full_hash != manifest.file_checksum {
@@ -275,19 +315,26 @@ impl FileReceiver {
                 },
             )
             .await?;
+            flush_before_close(&mut ctrl_send).await;
             return Err(anyhow::anyhow!("file checksum mismatch"));
         }
-        write_framed(
+        // Only confirm success once the file is in place.
+        fs::rename(&temp_path, &final_path).await?;
+        if state_path.exists() {
+            let _ = fs::remove_file(&state_path).await;
+        }
+        // The file is complete; a sender that has already gone away must not undo that.
+        if write_framed(
             &mut ctrl_send,
             &FinalAck {
                 success: true,
                 message: None,
             },
         )
-        .await?;
-        fs::rename(&temp_path, &final_path).await?;
-        if state_path.exists() {
-            let _ = fs::remove_file(&state_path).await;
+        .await
+        .is_ok()
+        {
+            flush_before_close(&mut ctrl_send).await;
         }
         Ok(final_path)
     }
@@ -636,6 +683,33 @@ mod test_hooks_tests {
         let got = simulated_lost_chunks_from_env();
         std::env::remove_var(TEST_SIMULATE_LOST_CHUNK_INDICES_ENV);
         assert_eq!(got, HashSet::from([1, 3, 5]));
+    }
+}
+
+#[cfg(test)]
+mod manifest_filename_tests {
+    use super::check_manifest_filename;
+
+    #[test]
+    fn accepts_only_one_plain_component() {
+        for ok in ["a.bin", ".hidden", "a..b", "run 1.fastq.gz", "ä.txt"] {
+            assert!(check_manifest_filename(ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "/",
+            "/etc/passwd",
+            "../a",
+            "a/b",
+            "a/",
+            "./a",
+            "a\\b",
+            "a\0b",
+        ] {
+            assert!(check_manifest_filename(bad).is_err(), "{bad:?}");
+        }
     }
 }
 

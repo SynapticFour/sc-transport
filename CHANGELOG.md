@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- `sct-core`: the receiver rejects manifest filenames that are not a plain file name. Before,
+  an unauthenticated sender could write outside the output directory (`../x`, `/abs/x`).
+- `sct-daemon` (**breaking**): no start without an API token; REST and metrics listeners bind to
+  `127.0.0.1` by default; local sources are restricted to the new `server.source_base_dir`.
+  Before, anyone who reached port 7273 could have local files sent to a host of their choice.
+- `sct-daemon --dev` (and `make dev`): tokenless API for local development, loopback only.
+- `sct-daemon`: symlinks below `output_base_dir` can no longer lead a destination outside it;
+  the bearer token is compared in constant time.
+- `sct-daemon`: an invalid `sct.toml` is an error instead of silently falling back to defaults.
+- `sct-core`: the receiver waits until the sender has its final ack. Before, a completed transfer
+  was sometimes reported as failed. Success is now confirmed only after the file is in place.
+- `sct-rucio`: the transfer tool sends the bearer token from `SCT_DAEMON_API_TOKEN`.
+
 ### Fixed
 
 - `sc-transport-quic`: QUIC Datagram-Extension (RFC 9221) war nicht ausgehandelt
@@ -15,9 +30,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Setzen von 1-MiB-Puffern in `connect_for_batch`, `sc-transport-datagrams`
   Client-Connect und Testinfrastruktur.
 
+### Withdrawn
+
+- The production "Go" of 2026-04-10. `sc-transport` is in development and not production ready.
+
 ### Added
 
-- `.github/workflows/ci.yml` und `quality-gate.yml`: automatische CI auf
+- `.github/workflows/ci.yml`: automatische CI auf
   push/PR. Schützt gegen Rückfälle bei completion_first, parity_shards,
   und anderen mehrfach regredierten Fixes.
 - `docs/RESULTS/2026-05-16-benchmark-I-final.md`: vollständige Streaming-Matrix

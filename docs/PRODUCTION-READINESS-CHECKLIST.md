@@ -3,6 +3,8 @@
 This checklist is the final gate for declaring `sc-transport` fully ready for
 production use in the Synaptic Core stack.
 
+**Current status: No-Go.** `sc-transport` is in development; section A is open.
+
 ## Exit Criteria
 
 - All items in sections A-D are checked.
@@ -88,7 +90,7 @@ All five open items below run in one go on any Ubuntu host with root, for exampl
 
 Before release, create a final decision record in:
 
-- [x] `docs/RESULTS/<date>-production-readiness-decision.md`
+- [ ] `docs/RESULTS/<date>-production-readiness-decision.md` (the Go of 2026-04-10 was [withdrawn](RESULTS/2026-03-23-production-readiness-decision.md) on 2026-12-16)
 
 Record must include:
 

@@ -5,9 +5,22 @@ Provides implementations of the `Transport` trait for telemetry delivery:
 
 **Synaptic Core stack:** see **[docs/ECOSYSTEM.md](docs/ECOSYSTEM.md)** for sc-specs, Synaptic-Core, and Synaptic-Core-Test.
 
+> **Status: in development, not production ready.** Testing is not complete. See the
+> [Production Readiness Checklist](docs/PRODUCTION-READINESS-CHECKLIST.md) for what is still open.
+
+### Local daemon for development
+
+```bash
+make dev     # sct-daemon --dev: REST API on 127.0.0.1:7273, no token
+```
+
+Files to send go into `dev/data/outgoing`, received files land in `dev/data/incoming`.
+Details: [dev mode](docs/sct-daemon-ops.md#dev-mode).
+
 ### Local daemon (Docker)
 
 ```bash
+echo "SCT_DAEMON_API_TOKEN=$(openssl rand -hex 32)" >> .env   # once; required
 make up      # start sct-daemon
 make down    # stop; keep volumes
 make destroy # stop; remove volumes
@@ -18,7 +31,7 @@ make destroy # stop; remove volumes
 | Crate | Transport | Status | When to use |
 |-------|-----------|--------|-------------|
 | sc-transport-core | Trait + shared transport contract | **Stable** | Downstream runtime interface and shared types. |
-| sc-transport-sse | In-process event fan-out (not HTTP SSE) | **Stable** | Default production transport implementation. |
+| sc-transport-sse | In-process event fan-out (not HTTP SSE) | **Stable** | Default transport implementation. |
 | sc-transport-quic | QUIC reliable streams | **Optional** | When 0-RTT reconnection or no HoL blocking matters. |
 | sc-transport-datagrams | QUIC unreliable datagrams | **Experimental (0.x)** | Research only. See [LIMITATIONS](docs/LIMITATIONS.md). |
 
@@ -29,7 +42,7 @@ scientific data transfer foundations:
 
 | Crate | Purpose | Status |
 |-------|---------|--------|
-| `sct-proto` | Manifest/chunk wire structures using `serde` + `bincode` | Bootstrap |
+| `sct-proto` | Manifest/chunk wire structures (`serde`; `sct-core` encodes them with `bincode`) | Bootstrap |
 | `sct-core` | SPARQ protocol, QUIC endpoint wrapper, sender/receiver MVP | Bootstrap |
 | `sct-cli` | `sct send|recv|probe|bench` command surface | Bootstrap |
 | `sct-bench` | Benchmark harness entrypoint | Bootstrap |
@@ -67,22 +80,22 @@ For Linux and macOS network emulation playbooks (including a 20 GB Toronto<->Auc
 
 ## Continuous integration
 
-Primary gate: GitHub Actions [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (two jobs on every push/PR, or **Run workflow** manually).
-Additional workflows: `experimental.yml` (datagram benches, non-blocking), `codeql.yml`, `quality-gate.yml`, `secret-scan.yml`, `dependency-review.yml`.
+Primary gate: GitHub Actions [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (one job, `rust`, on every push/PR, or **Run workflow** manually).
+Additional workflows: `experimental.yml` (datagram benches, non-blocking), `codeql.yml`, `secret-scan.yml`, `dependency-review.yml`.
 
 Optional **real-WAN** benchmarks: AWS EC2 workflow [`wan-test.yml`](.github/workflows/wan-test.yml) (Activate Credits, scheduled Mondays) or local Fly.io script [`scripts/wan_test_flyio.sh`](scripts/wan_test_flyio.sh). No cloud account needed for normal CI. See [`docs/WAN-CLOUD-CI.md`](docs/WAN-CLOUD-CI.md).
 
-| Job | Local equivalent | What it runs |
-|-----|----------------|--------------|
-| **test** | first part of `make ci` | `fmt`, clippy (`sct-core`, `sct-proto`), `sct-core` lib + integration tests (serial QUIC), cf-check p99 gate, `sct-proto` tests |
-| **workspace-integration** | `make ci-transport-integration` + `make ci-cli-daemon-smoke` (via `make test-integration` / `make ci`) | Clippy + unit tests for transport crates; `scripts/ci-transport-integration.sh` (`streaming_matrix` smoke + SSE/QUIC/datagram integration); `scripts/ci-cli-daemon-smoke.sh` (`cargo test -p sct-daemon`, `sct` loopback, `sct-daemon` REST receive + push) |
+| Part of the job | Local equivalent | What it runs |
+|-----------------|------------------|--------------|
+| Core | first part of `make ci` | `fmt`, clippy (whole workspace), `sct-core` lib + integration tests (serial QUIC), cf-check p99 gate, `sct-proto` tests |
+| Workspace integration | `make ci-transport-integration` + `make ci-cli-daemon-smoke` (via `make test-integration` / `make ci`) | `scripts/ci-transport-integration.sh` (`streaming_matrix` smoke + SSE/QUIC/datagram integration); `scripts/ci-cli-daemon-smoke.sh` (`cargo test -p sct-daemon`, `sct` loopback, `sct-daemon` REST receive + push) |
 
 ### Make targets
 
 | Target | Use when |
 |--------|----------|
-| `make ci` | Full pre-push gate (**both** CI jobs: sct-core + transport). |
-| `make ci-transport-integration` | Transport workspace only (CI job `workspace-integration`). |
+| `make ci` | Full pre-push gate (same checks as the CI job). |
+| `make ci-transport-integration` | Transport integration tests only. |
 | `make ci-all` | Alias for `make ci`. |
 | `make test-integration` | All integration tests, no fmt/clippy/cf-check (~fast feedback while iterating). |
 | `make test-integration-sct-core` | sct-core integration binaries only (`RUST_TEST_THREADS=1`). |
@@ -103,7 +116,7 @@ Optional **real-WAN** benchmarks: AWS EC2 workflow [`wan-test.yml`](.github/work
 - Benchmark JSON/MD from local runs goes under **`results/`** (gitignored); curated summaries belong in [`docs/RESULTS/`](docs/RESULTS/).
 
 ```bash
-make ci              # full gate (both CI jobs)
+make ci              # full gate (same checks as CI)
 make test-integration
 make profile-quic-good-large   # optional performance regression check
 ```
@@ -113,8 +126,9 @@ make profile-quic-good-large   # optional performance regression check
 The daemon provides transfer queueing, priority updates, cancellation, and restart recovery.
 
 - Daemon API: `POST /v1/transfer`, `GET/PATCH/DELETE /v1/transfer/{id}`, `GET /v1/transfers`
-- Optional `Authorization: Bearer` when `auth.api_token` or `SCT_DAEMON_API_TOKEN` is set
-- Destinations are jailed under `server.output_base_dir` (absolute client paths are not used as-is)
+- `Authorization: Bearer` is required on these routes. The daemon does not start without `SCT_DAEMON_API_TOKEN` or `auth.api_token`, except in [dev mode](docs/sct-daemon-ops.md#dev-mode)
+- REST and metrics listeners bind to `127.0.0.1` unless `server.http_bind` or `SCT_DAEMON_HTTP_BIND` says otherwise
+- Local sources must be below `server.source_base_dir`, destinations below `server.output_base_dir`; symlinks cannot lead out of either
 - Transfer modes:
   - push: `source=file://...` and `destination=sct://host:port`
   - receive: `source=sct://...` and `destination=<output-dir>`

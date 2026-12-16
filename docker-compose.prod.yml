@@ -4,13 +4,16 @@ services:
     platform: ${DOCKER_PLATFORM:-linux/amd64}
     ports:
       - "${SCT_LISTEN_PORT:-7272}:7272"
-      - "${SCT_API_PORT:-7273}:7273"
-      - "${SCT_METRICS_PORT:-9090}:9090"
+      - "${SCT_HTTP_HOST:-127.0.0.1}:${SCT_API_PORT:-7273}:7273"
+      - "${SCT_HTTP_HOST:-127.0.0.1}:${SCT_METRICS_PORT:-9090}:9090"
     volumes:
       - sct_data:/data
       - ${SCT_CONFIG:-./sct.toml}:/etc/sct/sct.toml:ro
     environment:
       RUST_LOG: ${RUST_LOG:-info}
+      # Inside the container the listeners must be reachable from the published ports.
+      SCT_DAEMON_HTTP_BIND: 0.0.0.0
+      SCT_DAEMON_API_TOKEN: ${SCT_DAEMON_API_TOKEN:-}
     restart: unless-stopped
 
 volumes:
