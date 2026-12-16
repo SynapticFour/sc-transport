@@ -19,9 +19,11 @@ pub struct SciBbrConfig {
 impl Default for SciBbrConfig {
     fn default() -> Self {
         Self {
-            startup_gain: 2.885,
+            startup_gain: 2.0,
             drain_gain: 0.35,
-            cwnd_gain: 2.0,
+            // quinn paces at 1.25 * cwnd / RTT, not at the controller's rate. A larger window
+            // would therefore push the bottleneck queue into constant tail drop.
+            cwnd_gain: 1.25,
             probe_rtt_cwnd_gain: 0.5,
             initial_cwnd_packets: 10,
             target_cwnd_headroom: 1.0,
@@ -37,9 +39,14 @@ pub enum BbrState {
     ProbeRtt,
 }
 
+/// Bandwidth is sampled once per round trip. A sample is bytes acknowledged per elapsed time;
+/// measuring between single ACKs instead would report the burst rate of the ACK clock, which is
+/// orders of magnitude too high and overruns the bottleneck queue.
 #[derive(Debug, Clone)]
 pub struct ScientificBbrController {
+    /// Windowed maximum of the per-round delivery rate.
     pub max_bandwidth_bps: f64,
+    /// Samples with strictly decreasing rates, so the front is the maximum (O(1) per sample).
     bandwidth_samples: VecDeque<(Instant, f64)>,
     pub min_rtt: Duration,
     /// EWMA of squared RTT deviation from `min_rtt` (seconds²).
@@ -47,16 +54,19 @@ pub struct ScientificBbrController {
     min_rtt_stamp: Instant,
     min_rtt_filter_window: Duration,
     pub state: BbrState,
-    pacing_rate_bps: f64,
     cwnd: u64,
     bdp: u64,
     config: Arc<SciBbrConfig>,
     mtu: u64,
+    /// Bandwidth that Startup must beat by 25 % to count as still growing.
+    full_bandwidth_bps: f64,
     startup_rounds_without_growth: u32,
     probe_bw_cycle_idx: usize,
-    last_ack: Option<Instant>,
+    probe_rtt_done: Instant,
     round_start: Instant,
-    ack_events_in_round: u64,
+    round_acked_bytes: u64,
+    round_lost_bytes: u64,
+    round_app_limited: bool,
     app_limited_samples: u64,
 }
 
@@ -66,118 +76,134 @@ impl ScientificBbrController {
         Self {
             max_bandwidth_bps: 0.0,
             bandwidth_samples: VecDeque::new(),
-            min_rtt: Duration::from_millis(100),
+            min_rtt: Duration::MAX,
             rtt_variance: 0.0,
             min_rtt_stamp: now,
             min_rtt_filter_window: Duration::from_secs(10),
             state: BbrState::Startup,
-            pacing_rate_bps: 0.0,
             cwnd: initial_cwnd,
             bdp: initial_cwnd,
             config,
             mtu: current_mtu as u64,
+            full_bandwidth_bps: 0.0,
             startup_rounds_without_growth: 0,
             probe_bw_cycle_idx: 0,
-            last_ack: None,
+            probe_rtt_done: now,
             round_start: now,
-            ack_events_in_round: 0,
+            round_acked_bytes: 0,
+            round_lost_bytes: 0,
+            round_app_limited: false,
             app_limited_samples: 0,
         }
     }
 
     pub fn on_acked(&mut self, bytes: u64, rtt: Duration, now: Instant, app_limited: bool) {
-        let elapsed = self
-            .last_ack
-            .map(|last| now.saturating_duration_since(last))
-            .unwrap_or_else(|| Duration::from_millis(1))
-            .as_secs_f64()
-            .max(0.000_001);
-        self.last_ack = Some(now);
-        self.ack_events_in_round = self.ack_events_in_round.saturating_add(1);
-        let delivery_rate_bps = (bytes as f64 * 8.0) / elapsed;
-        self.bandwidth_samples.push_back((now, delivery_rate_bps));
-        let bw_window = (self.min_rtt * 10).max(Duration::from_secs(2));
-        let cutoff = now.checked_sub(bw_window).unwrap_or(now);
-        while self
-            .bandwidth_samples
-            .front()
-            .map(|(t, _)| *t < cutoff)
-            .unwrap_or(false)
-        {
-            self.bandwidth_samples.pop_front();
-        }
-        let previous_max = self.max_bandwidth_bps;
-        if !app_limited {
-            self.max_bandwidth_bps = self
-                .bandwidth_samples
-                .iter()
-                .fold(0.0, |acc, (_, bw)| acc.max(*bw));
-        } else {
-            self.app_limited_samples = self.app_limited_samples.saturating_add(1);
+        self.round_acked_bytes = self.round_acked_bytes.saturating_add(bytes);
+        self.round_app_limited |= app_limited;
+        self.update_min_rtt(rtt, now);
+
+        if self.state == BbrState::Startup && !app_limited {
+            // Classic slow start until the first samples are in; exits on flat bandwidth.
+            self.cwnd = self.cwnd.saturating_add(bytes);
         }
 
-        if now.duration_since(self.min_rtt_stamp) > self.min_rtt_filter_window {
+        let elapsed = now.saturating_duration_since(self.round_start);
+        if elapsed < rtt.max(Duration::from_millis(1)) {
+            return;
+        }
+        self.end_round(elapsed, now);
+    }
+
+    fn update_min_rtt(&mut self, rtt: Duration, now: Instant) {
+        if rtt <= self.min_rtt {
+            self.min_rtt = rtt;
+            self.min_rtt_stamp = now;
+        } else if self.state != BbrState::ProbeRtt
+            && now.saturating_duration_since(self.min_rtt_stamp) > self.min_rtt_filter_window
+        {
+            // Drain the queue briefly so the path RTT becomes visible again.
             self.min_rtt = rtt;
             self.min_rtt_stamp = now;
             self.state = BbrState::ProbeRtt;
-        } else if rtt < self.min_rtt {
-            self.min_rtt = rtt;
-            self.min_rtt_stamp = now;
+            self.probe_rtt_done = now + Duration::from_millis(200).max(rtt);
         }
-        self.min_rtt = self.min_rtt.min(rtt);
+        // RTT-Varianz für den PredictiveStabilizer: EWMA der quadratischen Abweichung vom Minimum.
+        let deviation = rtt.as_secs_f64() - self.min_rtt.as_secs_f64();
+        self.rtt_variance = 0.9 * self.rtt_variance + 0.1 * deviation.powi(2);
+    }
 
-        // RTT-Varianz für den PredictiveStabilizer berechnen.
-        // Einfacher EWMA der quadratischen RTT-Abweichung vom Minimum.
-        let rtt_f = rtt.as_secs_f64();
-        let min_f = self.min_rtt.as_secs_f64();
-        let variance_sample = (rtt_f - min_f).powi(2);
-        self.rtt_variance = 0.9 * self.rtt_variance + 0.1 * variance_sample;
+    fn end_round(&mut self, elapsed: Duration, now: Instant) {
+        let rate_bps = self.round_acked_bytes as f64 * 8.0 / elapsed.as_secs_f64();
+        let app_limited = std::mem::take(&mut self.round_app_limited);
+        let lost = std::mem::take(&mut self.round_lost_bytes);
+        // Far above random path loss: the bottleneck queue is full. The floor keeps a few early
+        // losses on a still small window from ending Startup.
+        let overrun = lost > self.mtu * 32 && lost * 10 > self.round_acked_bytes;
+        self.round_acked_bytes = 0;
+        self.round_start = now;
 
+        // An app-limited round shows what we sent, not what the path can carry: it may raise the
+        // estimate but never replace a better one.
+        if app_limited {
+            self.app_limited_samples = self.app_limited_samples.saturating_add(1);
+        }
+        if !app_limited || rate_bps >= self.max_bandwidth_bps {
+            let window = (self.min_rtt * 10).max(Duration::from_secs(2));
+            while self
+                .bandwidth_samples
+                .front()
+                .is_some_and(|(t, _)| now.saturating_duration_since(*t) > window)
+            {
+                self.bandwidth_samples.pop_front();
+            }
+            while self
+                .bandwidth_samples
+                .back()
+                .is_some_and(|(_, bw)| *bw <= rate_bps)
+            {
+                self.bandwidth_samples.pop_back();
+            }
+            self.bandwidth_samples.push_back((now, rate_bps));
+            self.max_bandwidth_bps = self.bandwidth_samples[0].1;
+        }
         self.bdp = ((self.max_bandwidth_bps / 8.0) * self.min_rtt.as_secs_f64()) as u64;
         self.bdp = self.bdp.max(self.mtu * 4);
+        let bdp = self.bdp as f64 * self.config.target_cwnd_headroom;
 
         match self.state {
             BbrState::Startup => {
-                self.cwnd = ((self.config.startup_gain * self.bdp as f64)
-                    * self.config.target_cwnd_headroom) as u64;
-                if self.max_bandwidth_bps <= previous_max * 1.05 {
-                    self.startup_rounds_without_growth += 1;
-                } else {
+                if self.max_bandwidth_bps >= self.full_bandwidth_bps * 1.25 {
+                    self.full_bandwidth_bps = self.max_bandwidth_bps;
                     self.startup_rounds_without_growth = 0;
+                } else if !app_limited {
+                    self.startup_rounds_without_growth += 1;
                 }
-                if self.startup_rounds_without_growth >= 3 {
+                if overrun || self.startup_rounds_without_growth >= 3 {
                     self.state = BbrState::Drain;
+                    self.cwnd = (self.config.drain_gain * bdp) as u64;
+                } else {
+                    self.cwnd = self.cwnd.min((self.config.startup_gain * bdp) as u64);
                 }
             }
             BbrState::Drain => {
-                self.cwnd = (self.config.drain_gain * self.bdp as f64) as u64;
                 self.state = BbrState::ProbeBw;
+                self.cwnd = (self.config.cwnd_gain * bdp) as u64;
             }
             BbrState::ProbeBw => {
                 const GAINS: [f64; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
-                if now.duration_since(self.round_start)
-                    >= self.min_rtt.max(Duration::from_millis(50))
-                {
-                    self.round_start = now;
-                    self.probe_bw_cycle_idx = (self.probe_bw_cycle_idx + 1) % GAINS.len();
-                    self.ack_events_in_round = 0;
-                }
+                self.probe_bw_cycle_idx = (self.probe_bw_cycle_idx + 1) % GAINS.len();
                 let gain = GAINS[self.probe_bw_cycle_idx];
-                let app_limited_scale = if app_limited { 0.9 } else { 1.0 };
-                self.cwnd =
-                    ((self.config.cwnd_gain * self.bdp as f64) * gain * app_limited_scale) as u64;
+                self.cwnd = (self.config.cwnd_gain * bdp * gain) as u64;
             }
             BbrState::ProbeRtt => {
-                self.cwnd =
-                    ((self.config.probe_rtt_cwnd_gain * self.bdp as f64) as u64).max(self.mtu * 4);
-                if now.duration_since(self.min_rtt_stamp) >= Duration::from_millis(200) {
+                self.cwnd = (self.config.probe_rtt_cwnd_gain * bdp) as u64;
+                if now >= self.probe_rtt_done {
                     self.state = BbrState::ProbeBw;
+                    self.cwnd = (self.config.cwnd_gain * bdp) as u64;
                 }
             }
         }
-        self.pacing_rate_bps = self
-            .max_bandwidth_bps
-            .max((self.cwnd as f64 * 8.0) / elapsed);
+        self.cwnd = self.cwnd.max(self.mtu * 4);
     }
 }
 
@@ -200,9 +226,10 @@ impl Controller for ScientificBbrController {
         _now: Instant,
         _sent: Instant,
         _is_persistent_congestion: bool,
-        _lost_bytes: u64,
+        lost_bytes: u64,
     ) {
-        // BBR-style behavior: do not multiplicatively reduce cwnd on loss.
+        // BBR-style: loss does not shrink the window. It only ends Startup (see `end_round`).
+        self.round_lost_bytes = self.round_lost_bytes.saturating_add(lost_bytes);
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
@@ -217,7 +244,7 @@ impl Controller for ScientificBbrController {
     fn metrics(&self) -> ControllerMetrics {
         let mut m = ControllerMetrics::default();
         m.congestion_window = self.window();
-        m.pacing_rate = Some(self.pacing_rate_bps as u64);
+        m.pacing_rate = Some(self.max_bandwidth_bps as u64);
         m
     }
 
@@ -349,12 +376,33 @@ mod tests {
             c.on_acked(
                 1200 * 10,
                 Duration::from_millis(80),
-                now + Duration::from_millis(i),
+                now + Duration::from_millis(80 * (i + 1)),
                 false,
             );
         }
         assert!(matches!(c.state, BbrState::Drain | BbrState::ProbeBw));
         assert!(c.window() >= base);
+    }
+
+    /// Many ACKs arrive back to back in one burst; the estimate must stay near the path rate.
+    #[test]
+    fn ack_bursts_do_not_inflate_bandwidth() {
+        let cfg = Arc::new(SciBbrConfig::default());
+        let start = Instant::now();
+        let mut c = ScientificBbrController::new(cfg, start, 1200);
+        let path_bps = 300_000_000_f64;
+        let rtt = Duration::from_millis(50);
+        for burst in 1..=100_u64 {
+            let at = start + Duration::from_millis(10 * burst);
+            let packets = (path_bps / 8.0 * 0.010 / 1200.0) as u64;
+            for _ in 0..packets {
+                c.on_acked(1200, rtt, at, false);
+            }
+        }
+        let ratio = c.max_bandwidth_bps / path_bps;
+        assert!((0.8..1.3).contains(&ratio), "ratio={ratio}");
+        let bdp = path_bps / 8.0 * rtt.as_secs_f64();
+        assert!((c.window() as f64) < bdp * 3.0, "window={}", c.window());
     }
 
     #[test]
