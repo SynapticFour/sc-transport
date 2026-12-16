@@ -7,6 +7,10 @@ listen_port = 7272
 api_port = 7273
 max_concurrent_transfers = 4
 output_base_dir = "/data/incoming"
+# Local files can only be sent from below this directory.
+source_base_dir = "/data/outgoing"
+# REST and metrics listeners. Env `SCT_DAEMON_HTTP_BIND` overrides (the compose files set it).
+http_bind = "127.0.0.1"
 
 [transfer]
 default_chunk_size_mb = 4
@@ -17,7 +21,8 @@ enable_resumption = true
 [auth]
 mode = "tofu"
 known_hosts_file = "~/.sct/known_hosts"
-# Optional REST bearer token. Env `SCT_DAEMON_API_TOKEN` overrides. Empty = unauthenticated API.
+# Required: the daemon does not start without a token. Set it here or in env `SCT_DAEMON_API_TOKEN`
+# (env wins). Generate one with: openssl rand -hex 32
 api_token = ""
 
 [metrics]

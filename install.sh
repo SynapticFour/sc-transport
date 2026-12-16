@@ -26,6 +26,12 @@ if [ -z "${SCT_VERSION:-}" ]; then
   exit 1
 fi
 
+if [ -z "${SCT_DAEMON_API_TOKEN:-}" ] && ! grep -Eq '^[[:space:]]*api_token[[:space:]]*=[[:space:]]*"[^"]+"' "${SCT_CONFIG:-sct.toml}"; then
+  echo "ERROR: Kein API-Token gesetzt, der Daemon startet so nicht."
+  echo "       In .env eintragen: SCT_DAEMON_API_TOKEN=\$(openssl rand -hex 32)"
+  exit 1
+fi
+
 export SCT_VERSION
 command -v docker >/dev/null || { echo "ERROR: Docker nicht gefunden."; exit 1; }
 

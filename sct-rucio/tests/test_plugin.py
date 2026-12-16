@@ -79,3 +79,19 @@ def test_cancel_and_update_priority_call_rest_endpoints():
         assert tool.update_priority("a", 1) is True
         assert mock_delete.call_count == 2
         mock_patch.assert_called_once()
+
+
+def test_every_request_carries_the_bearer_token(monkeypatch):
+    monkeypatch.setenv("SCT_DAEMON_API_TOKEN", "t0ken")
+    with patch("sct_rucio.plugin.requests") as mock_requests:
+        mock_requests.post.return_value = DummyResp(payload={"transfer_id": "abc"})
+        mock_requests.get.return_value = DummyResp(payload={"status": "queued"})
+        mock_requests.delete.return_value = DummyResp(status_code=204)
+        mock_requests.patch.return_value = DummyResp(status_code=204)
+        tool = SctTransferTool("localhost")
+        tool.submit(["sct://host/path"], {})
+        tool.query(["abc"])
+        tool.cancel(["abc"])
+        tool.update_priority("abc", 1)
+        for call in (mock_requests.post, mock_requests.get, mock_requests.delete, mock_requests.patch):
+            assert call.call_args.kwargs["headers"] == {"Authorization": "Bearer t0ken"}

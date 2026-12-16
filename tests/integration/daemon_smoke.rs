@@ -8,6 +8,8 @@ use smoke::{file_bytes, sct_bin, sct_daemon_bin, with_timeout, ChildGuard};
 use std::net::TcpListener;
 use tokio::process::Command;
 
+const API_TOKEN: &str = "smoke-token";
+
 #[tokio::test]
 #[serial]
 async fn daemon_receive_via_rest_and_cli_send() {
@@ -40,6 +42,7 @@ listen_port = {quic_port}
 api_port = {api_port}
 max_concurrent_transfers = 2
 output_base_dir = "{data}"
+source_base_dir = "{data}"
 
 [transfer]
 default_chunk_size_mb = 1
@@ -50,6 +53,7 @@ enable_resumption = true
 [auth]
 mode = "tofu"
 known_hosts_file = "~/.sct/known_hosts"
+api_token = "{API_TOKEN}"
 
 [metrics]
 enabled = false
@@ -74,6 +78,7 @@ format = "text"
         daemon_cmd
             .current_dir(tmp.path())
             .env("RUST_LOG", "warn")
+            .env_remove("SCT_DAEMON_API_TOKEN")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit());
         let daemon_child = daemon_cmd.spawn().expect("spawn daemon");
@@ -88,6 +93,7 @@ format = "text"
         });
         let submit = client
             .post(format!("http://127.0.0.1:{api_port}/v1/transfer"))
+            .bearer_auth(API_TOKEN)
             .json(&submit_body)
             .send()
             .await
@@ -118,6 +124,7 @@ format = "text"
                 .get(format!(
                     "http://127.0.0.1:{api_port}/v1/transfer/{transfer_id}"
                 ))
+                .bearer_auth(API_TOKEN)
                 .send()
                 .await
                 .expect("get transfer");
@@ -176,6 +183,7 @@ listen_port = 17272
 api_port = {api_port}
 max_concurrent_transfers = 2
 output_base_dir = "{data}"
+source_base_dir = "{data}"
 
 [transfer]
 default_chunk_size_mb = 1
@@ -186,6 +194,7 @@ enable_resumption = true
 [auth]
 mode = "tofu"
 known_hosts_file = "~/.sct/known_hosts"
+api_token = "{API_TOKEN}"
 
 [metrics]
 enabled = false
@@ -223,6 +232,7 @@ format = "text"
         daemon_cmd
             .current_dir(tmp.path())
             .env("RUST_LOG", "warn")
+            .env_remove("SCT_DAEMON_API_TOKEN")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit());
         let daemon_child = daemon_cmd.spawn().expect("spawn daemon");
@@ -236,6 +246,7 @@ format = "text"
         });
         let submit = client
             .post(format!("http://127.0.0.1:{api_port}/v1/transfer"))
+            .bearer_auth(API_TOKEN)
             .json(&submit_body)
             .send()
             .await
@@ -250,6 +261,7 @@ format = "text"
                 .get(format!(
                     "http://127.0.0.1:{api_port}/v1/transfer/{transfer_id}"
                 ))
+                .bearer_auth(API_TOKEN)
                 .send()
                 .await
                 .expect("get transfer");
@@ -271,6 +283,25 @@ format = "text"
 
         let _daemon_guard = ChildGuard(daemon_child);
         let _recv_guard = ChildGuard(recv_child);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn daemon_refuses_to_start_without_token() {
+    with_timeout("daemon_refuses_to_start_without_token", 30, async {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out = Command::new(sct_daemon_bin())
+            .current_dir(tmp.path())
+            .env_remove("SCT_DAEMON_API_TOKEN")
+            .kill_on_drop(true)
+            .output()
+            .await
+            .expect("run daemon");
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("SCT_DAEMON_API_TOKEN"), "{stderr}");
     })
     .await;
 }
