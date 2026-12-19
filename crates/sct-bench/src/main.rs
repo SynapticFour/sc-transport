@@ -309,11 +309,11 @@ fn write_test_file(path: &Path, size_mib: usize) -> Result<()> {
     let mut state: u64 = 0x9E37_79B9_7F4A_7C15 ^ size_mib as u64;
     let mut chunk = vec![0u8; 1024 * 1024];
     while remaining > 0 {
-        for word in chunk.chunks_exact_mut(8) {
+        for word in chunk.as_chunks_mut::<8>().0 {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            word.copy_from_slice(&state.to_le_bytes());
+            *word = state.to_le_bytes();
         }
         let n = remaining.min(chunk.len());
         f.write_all(&chunk[..n])?;
