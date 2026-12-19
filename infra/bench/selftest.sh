@@ -26,7 +26,11 @@ python3 - "$tmp/out/results.csv" <<'PY'
 import csv, sys
 rows = list(csv.DictReader(open(sys.argv[1])))
 bad = [r for r in rows if r["error"] and r["tool"] != "tcp-bbr-1"]  # BBR depends on the host kernel
-assert len(rows) == 7 and not bad, bad
+# 2 sizes x 4 file tools + 3 TCP memory tests
+assert len(rows) == 11 and not bad, (len(rows), bad)
+files = [r for r in rows if r["size_mb"] != "0"]
+assert all(r["cpu_sender_cores"] and r["cpu_receiver_cores"] for r in files), "CPU not recorded"
+assert all(r["sct_sent_packets"] for r in files if r["tool"] == "sct"), "sct counters missing"
 PY
 if grep -rE "$(ip a)|$(ip b)" "$tmp/out"; then echo "results contain an address" >&2; exit 1; fi
 for c in a b; do

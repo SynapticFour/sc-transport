@@ -137,7 +137,7 @@ def up(args):
             time.sleep(POLL_S)
         s["ip"] = inst["main_ip"]
         # Test ports are open between the servers of this run only.
-        for proto, port in (("udp", "9410"), ("tcp", "5201"), ("udp", "5201")):
+        for proto, port in (("udp", "9410"), ("tcp", "9411"), ("tcp", "5201"), ("udp", "5201")):
             allow(proto, port, s["ip"], 32)
         save(args.state, state)
     print(f"{len(state['servers'])} servers are up")
