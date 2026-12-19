@@ -204,7 +204,9 @@ def start_file_listener(receiver, tool, name, timeout):
         # kill it and add a fixed delay). -b: 256 KiB blocks, not socat's 8 KiB default.
         f"nohup socat -b 262144 -t {timeout} -T {timeout} {addr} SYSTEM:'cat > in/{name}' "
         ">socat.log 2>&1 </dev/null &\n"
-        f"for _ in $(seq 50); do ss -ltn | grep -q ':{FILE_PORT} ' && exit 0; sleep 0.1; done; "
+        # Listening check from /proc (no iproute2 needed); connecting would use up the listener.
+        f"for _ in $(seq 50); do {{ cat /proc/net/tcp; cat /proc/net/tcp6 2>/dev/null || true; }} | "
+        f"awk '$2 ~ /:{FILE_PORT:04X}$/ && $4 == \"0A\" {{f=1}} END {{exit !f}}' && exit 0; sleep 0.1; done; "
         "cat socat.log >&2; exit 1"
     )
 
