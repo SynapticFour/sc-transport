@@ -185,6 +185,25 @@ def down(args):
             time.sleep(POLL_S)
 
 
+def inspect(args):
+    """Prints what Vultr says about the servers of a run: for diagnosing a failed run before `down`."""
+    with open(args.state) as f:
+        state = json.load(f)
+    groups = set()
+    for s in state.get("servers", []):
+        if "id" not in s:
+            continue
+        i = call("GET", f"/instances/{s['id']}")["instance"]
+        print(f"{s['role']:9}{i.get('region')} status={i.get('status')} power={i.get('power_status')} "
+              f"server={i.get('server_status')} os={i.get('os')} firewall={i.get('firewall_group_id') or 'none'}")
+        if i.get("firewall_group_id"):
+            groups.add(i["firewall_group_id"])
+    for g in groups:
+        for r in listing(f"/firewalls/{g}/rules", "firewall_rules"):
+            print(f"  rule {r.get('ip_type')} {r.get('protocol')} port={r.get('port')} "
+                  f"from {r.get('subnet')}/{r.get('subnet_size')} action={r.get('action')}")
+
+
 def age_hours(item):
     created = datetime.datetime.fromisoformat(item["date_created"].replace("Z", "+00:00"))
     return (datetime.datetime.now(datetime.timezone.utc) - created).total_seconds() / 3600
@@ -221,10 +240,11 @@ def main():
             s.add_argument("--state", required=True)
             s.add_argument("--run", help="run-<id>")
     sub.add_parser("down").add_argument("--state", required=True)
+    sub.add_parser("inspect").add_argument("--state", required=True)
     sub.add_parser("janitor").add_argument("--dry-run", action="store_true")
     args = p.parse_args()
     try:
-        {"plan": choose, "up": up, "down": down, "janitor": janitor}[args.cmd](args)
+        {"plan": choose, "up": up, "down": down, "inspect": inspect, "janitor": janitor}[args.cmd](args)
     except RuntimeError as err:
         sys.exit(f"ERROR: {err}")
 

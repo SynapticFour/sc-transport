@@ -28,7 +28,16 @@ work="$(mktemp -d)"
 state="$work/state.json"
 out="${OUT:-wan-results/$(date -u +%Y%m%dT%H%M%SZ)}"
 finish() {
+  local rc=$?
   trap - EXIT INT TERM
+  if [ "$rc" -ne 0 ] && [ -f "$state" ]; then
+    echo "== diagnostics before teardown (exit $rc)"
+    python3 infra/vultr/vultr.py inspect --state "$state" || true
+    for ip in $(python3 -c 'import json,sys; print(" ".join(s.get("ip","") for s in json.load(open(sys.argv[1]))["servers"]))' "$state"); do
+      if timeout 8 bash -c "exec 3<>/dev/tcp/$ip/22" 2>/dev/null; then echo "tcp/22 open on a server"
+      else echo "tcp/22 not reachable on a server"; fi
+    done
+  fi
   if [ -f "$state" ]; then
     python3 infra/vultr/vultr.py down --state "$state" || {
       echo "Servers may still be running and cost money. State: $state" >&2; exit 1; }
