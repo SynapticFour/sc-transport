@@ -50,12 +50,22 @@ class Host:
         if key:
             self.opts += ["-i", key, "-o", "IdentitiesOnly=yes"]
 
-    def run(self, script, check=True, timeout=900):
+    # ssh exit 255 with one of these means the connection was never set up, so the script did
+    # not run and repeating it is safe. Fresh servers restart sshd once during first boot.
+    SETUP_ERRORS = ("banner exchange", "kex_exchange_identification", "Connection refused",
+                    "Connection timed out", "Connection reset", "Connection closed by remote host")
+
+    def run(self, script, check=True, timeout=900, attempts=6):
         """Runs a bash script on the host and returns its stdout."""
-        p = subprocess.run(
-            ["ssh", *self.opts, self.target, "bash -s"],
-            input="set -euo pipefail\n" + script, text=True, capture_output=True, timeout=timeout,
-        )
+        for attempt in range(attempts):
+            p = subprocess.run(
+                ["ssh", *self.opts, self.target, "bash -s"],
+                input="set -euo pipefail\n" + script, text=True, capture_output=True, timeout=timeout,
+            )
+            if p.returncode == 255 and any(e in p.stderr for e in self.SETUP_ERRORS) and attempt < attempts - 1:
+                time.sleep(10)
+                continue
+            break
         if check and p.returncode != 0:
             raise RuntimeError(f"remote command failed ({p.returncode}): {p.stderr.strip()[-800:]}")
         return p.stdout.strip()
