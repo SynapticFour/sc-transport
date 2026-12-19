@@ -16,7 +16,7 @@ One command from your computer, for two Debian/Ubuntu hosts with root or passwor
 python3 infra/bench/bench.py --sender root@CONTABO --receiver root@RACKNERD --build main
 ```
 
-It builds `sct` on the sender and copies the binary to the receiver, so the receiver may be small. It installs `iperf3` and `rsync`, raises the UDP buffer limits until the next reboot, and removes its files, key and ufw rules at the end. Open UDP 9410 and TCP+UDP 5201 in the provider's firewall if there is one. Swap the hosts to measure the other direction.
+It builds `sct` on the sender and copies the binary to the receiver, so the receiver may be small. It installs `iperf3`, `rsync` and `socat`, raises the UDP buffer limits until the next reboot, and removes its files, key and ufw rules at the end. Open UDP 9410, TCP 9411 and TCP+UDP 5201 in the provider's firewall if there is one. Swap the hosts to measure the other direction.
 
 ## WAN test and netem campaign
 

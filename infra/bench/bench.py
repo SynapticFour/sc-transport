@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare sct with rsync and plain TCP between two Linux hosts you can reach over SSH.
+"""Compare sct with rsync, TCP and TLS file transfers and plain TCP between two Linux hosts over SSH.
 
 Runs on your machine or a CI runner and drives both hosts. Needs only Python 3.9+ and ssh/scp.
 
@@ -7,7 +7,13 @@ Runs on your machine or a CI runner and drives both hosts. Needs only Python 3.9
   python3 infra/bench/bench.py --sender root@A --receiver root@B --binary target/release/sct
 
 The hosts need Debian/Ubuntu and root or passwordless sudo. Data flows sender -> receiver on
-UDP 9410 (sct), TCP 22 (rsync) and TCP+UDP 5201 (iperf3). If ufw is active, rules for the peer
+UDP 9410 (sct), TCP 22 (rsync), TCP 9411 (tcp-file, tls-file) and TCP+UDP 5201 (iperf3).
+
+Like for like: every file tool moves the same random file from disk to disk, and its clock
+stops only when the receiver has the whole file (sct waits for the receiver's final ack,
+rsync for the remote side, socat for the receiver to close). Checksums are compared after
+the clock stops. CPU use on both hosts is recorded per transfer, and sct's QUIC counters
+(RTT, losses, congestion window, datagrams per send call) come from `sct send --json`. If ufw is active, rules for the peer
 are added and removed again; a provider firewall you must open yourself.
 Results: results.csv, summary.md and environment.json in --out. They contain no IP addresses.
 """
@@ -26,10 +32,19 @@ import tempfile
 import time
 
 SCT_PORT = 9410
+FILE_PORT = 9411
 IPERF_PORT = 5201
 DIR = "sct-bench"  # in the SSH user's home on both hosts
 KEY_MARK = "sct-bench-temporary"
-TOOLS = ("sct", "rsync", "tcp-cubic-1", "tcp-cubic-8", "tcp-bbr-1")
+FILE_TOOLS = ("sct", "tls-file", "tcp-file", "rsync")
+TOOLS = FILE_TOOLS + ("tcp-cubic-1", "tcp-cubic-8", "tcp-bbr-1")
+# What each tool does, so the report never compares unlike things without saying so.
+KIND = {
+    "sct": "file, encrypted (QUIC/TLS 1.3)", "tls-file": "file, encrypted (TCP/TLS)",
+    "tcp-file": "file, plain TCP", "rsync": "file, encrypted (SSH)",
+    "tcp-cubic-1": "memory, plain TCP", "tcp-cubic-8": "memory, plain TCP, 8 streams",
+    "tcp-bbr-1": "memory, plain TCP",
+}
 
 
 def log(msg):
@@ -98,9 +113,9 @@ def prepare(host, peer):
     host.sudo(
         "command -v cloud-init >/dev/null && timeout 600 cloud-init status --wait >/dev/null 2>&1 || true; "
         "export DEBIAN_FRONTEND=noninteractive; "
-        "command -v iperf3 >/dev/null && command -v rsync >/dev/null || { "
+        "command -v iperf3 >/dev/null && command -v rsync >/dev/null && command -v socat >/dev/null || { "
         "apt-get -o Acquire::Retries=5 -o DPkg::Lock::Timeout=600 update -qq; "
-        "apt-get -o Acquire::Retries=5 -o DPkg::Lock::Timeout=600 install -y -qq iperf3 rsync iputils-ping >/dev/null; }; "
+        "apt-get -o Acquire::Retries=5 -o DPkg::Lock::Timeout=600 install -y -qq iperf3 rsync socat openssl iputils-ping >/dev/null; }; "
         "sysctl -qw net.core.rmem_max=33554432 net.core.wmem_max=33554432 || true; "
         "modprobe tcp_bbr 2>/dev/null || true; "
         "if command -v ufw >/dev/null && ufw status | grep -q 'Status: active'; then "
@@ -159,19 +174,68 @@ def start_receiver(receiver):
         f"cd ~/{DIR}; pkill -f '[s]ct-bench/sct recv' || true; pkill -f '[i]perf3 -s -p {IPERF_PORT}' || true; sleep 0.3\n"
         f"nohup ~/{DIR}/sct recv --port {SCT_PORT} --output-dir in --daemon >recv.log 2>&1 </dev/null &\n"
         f"nohup iperf3 -s -p {IPERF_PORT} >iperf.log 2>&1 </dev/null &\n"
+        "[ -f tls.pem ] || { openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes "
+        "-subj /CN=sct-bench -days 2 -keyout tls.key -out tls.crt 2>/dev/null && cat tls.key tls.crt > tls.pem; }\n"
         "sleep 1; pgrep -f '[s]ct-bench/sct recv' >/dev/null || { cat recv.log >&2; exit 1; }"
     )
 
 
-def transfer(tool, sender, receiver, name, size_mb, digest, timeout):
+def cpu_snapshot(host):
+    """(busy jiffies, total jiffies, cpus) from /proc/stat."""
+    first, cpus = host.run("head -1 /proc/stat; nproc").splitlines()
+    v = [int(x) for x in first.split()[1:]]
+    idle = v[3] + (v[4] if len(v) > 4 else 0)
+    return sum(v) - idle, sum(v), int(cpus)
+
+
+def cores_used(before, after):
+    busy, total = after[0] - before[0], after[1] - before[1]
+    return round(busy / total * after[2], 2) if total > 0 else None
+
+
+def start_file_listener(receiver, tool, name, timeout):
+    """One-shot socat listener that writes the stream to in/<name> and closes when it ends."""
+    addr = f"TCP-LISTEN:{FILE_PORT},reuseaddr"
+    if tool == "tls-file":
+        addr = f"OPENSSL-LISTEN:{FILE_PORT},reuseaddr,cert=tls.pem,verify=0"
+    receiver.run(
+        f"cd ~/{DIR}; pkill -f '[s]ocat .*{FILE_PORT}' || true; "
+        # -t: after the stream ends, wait for `cat` to finish before closing (default 0.5 s would
+        # kill it and add a fixed delay). -b: 256 KiB blocks, not socat's 8 KiB default.
+        f"nohup socat -b 262144 -t {timeout} -T {timeout} {addr} SYSTEM:'cat > in/{name}' "
+        ">socat.log 2>&1 </dev/null &\n"
+        f"for _ in $(seq 50); do ss -ltn | grep -q ':{FILE_PORT} ' && exit 0; sleep 0.1; done; "
+        "cat socat.log >&2; exit 1"
+    )
+
+
+def transfer(tool, sender, receiver, name, size_mb, digest, timeout, extra):
+    """Moves one file and returns its goodput in Mbit/s; fills `extra` with CPU and sct counters."""
     if tool == "sct":
-        cmd = f"./sct send {name} sct://{receiver.addr}:{SCT_PORT} --compression none --quiet"
+        cmd = f"./sct send {name} sct://{receiver.addr}:{SCT_PORT} --compression none --json"
+    elif tool in ("tcp-file", "tls-file"):
+        start_file_listener(receiver, tool, name, timeout)
+        peer = f"TCP:{receiver.addr}:{FILE_PORT}"
+        if tool == "tls-file":
+            peer = f"OPENSSL:{receiver.addr}:{FILE_PORT},verify=0"
+        # Bidirectional, so socat waits until the receiver closes after writing the last byte.
+        cmd = f"socat -b 262144 -t {timeout} OPEN:{name},rdonly!!STDOUT {peer}"
     else:
         cmd = (
             "rsync --whole-file --inplace -e 'ssh -i ./key -o StrictHostKeyChecking=accept-new "
             f"-o UserKnownHostsFile=./known -o BatchMode=yes' {name} {receiver.target}:{DIR}/in/{name}"
         )
+    before = cpu_snapshot(sender), cpu_snapshot(receiver)
     seconds = timed(sender, cmd, timeout)
+    after = cpu_snapshot(sender), cpu_snapshot(receiver)
+    extra["cpu_sender_cores"] = cores_used(before[0], after[0])
+    extra["cpu_receiver_cores"] = cores_used(before[1], after[1])
+    if tool == "sct":
+        last = sender.run(f"cd ~/{DIR}; grep '\"final\"' cmd.log | tail -1", check=False)
+        try:
+            extra.update({f"sct_{k}": v for k, v in json.loads(last).items() if k != "final"})
+        except ValueError:
+            pass
     got = receiver.run(f"cd ~/{DIR}/in; sha256sum {name} | cut -d' ' -f1; rm -f {name}")
     if got != digest:
         raise RuntimeError("content differs")
@@ -187,25 +251,29 @@ def measure(args, sender, receiver, rows):
         )
 
     def record(run, tool, size, fn):
+        extra = {}
         try:
-            mbps, error = round(fn(), 1), ""
+            mbps, error = round(fn(extra), 1), ""
         except (RuntimeError, subprocess.TimeoutExpired) as err:
             mbps, error = "", str(err).replace("\n", " ")[-200:]
             for host in (sender, receiver):
                 error = error.replace(host.addr, "HOST")
             start_receiver(receiver)
-        rows.append({"run": run, "tool": tool, "size_mb": size, "mbit_s": mbps, "error": error})
-        log(f"run {run} {tool:12} {size:>5} MB  {mbps or 'FAILED ' + error}")
+        rows.append({"run": run, "tool": tool, "size_mb": size, "mbit_s": mbps, "error": error, **extra})
+        cpu = ""
+        if extra.get("cpu_sender_cores") is not None:
+            cpu = f"  cpu {extra['cpu_sender_cores']}/{extra.get('cpu_receiver_cores')} cores"
+        log(f"run {run} {tool:12} {size:>5} MB  {mbps or 'FAILED ' + error}{cpu}")
 
     # Interleaved, so a change of the path during the test hits every tool alike.
     for run in range(1, args.repeats + 1):
         for size in args.sizes:
-            for tool in ("sct", "rsync"):
-                record(run, tool, size, lambda: transfer(
-                    tool, sender, receiver, f"{size}mb.bin", size, digests[size], args.timeout))
+            for tool in FILE_TOOLS:
+                record(run, tool, size, lambda extra: transfer(
+                    tool, sender, receiver, f"{size}mb.bin", size, digests[size], args.timeout, extra))
         for tool, extra in (("tcp-cubic-1", "-C cubic"), ("tcp-cubic-8", "-C cubic -P 8"),
                             ("tcp-bbr-1", "-C bbr")):
-            record(run, tool, 0, lambda: iperf(
+            record(run, tool, 0, lambda _extra: iperf(
                 sender, receiver, f"-t {args.seconds} {extra}")["sum_received"]["bits_per_second"] / 1e6)
 
 
@@ -235,19 +303,43 @@ def summarize(rows, env):
         f"ping {env['path'].get('ping_avg_ms') or '?'} ms, "
         f"UDP loss at {env['path'].get('udp_offered_mbit_s', '?')} Mbit/s: "
         f"{env['path'].get('udp_loss_percent', '?')} %", "",
-        "Median goodput. File transfers include connection setup, disk and checksums; "
-        "the TCP rows are iperf3 memory-to-memory and show what the path gives plain TCP.", "",
-        "| Tool | Size | Mbit/s | min-max | runs ok |", "|---|---|---|---|---|",
+        "Median goodput. File rows: same random file, disk to disk, clock stops when the receiver "
+        "has it all. Memory rows: iperf3, 10 s, what the path gives plain TCP. "
+        "CPU: cores busy on sender/receiver during the transfer (whole host).", "",
+        "| Tool | Kind | Size | Mbit/s | min-max | runs ok | CPU send/recv (cores) |",
+        "|---|---|---|---|---|---|---|",
     ]
     for (tool, size), v in sorted(cells.items(), key=lambda kv: (kv[0][1] == 0, kv[0][1], TOOLS.index(kv[0][0]))):
         ok = [r["mbit_s"] for r in v if r["mbit_s"] != ""]
         shown = f"{med[(tool, size)]:.0f} | {min(ok):.0f}-{max(ok):.0f}" if ok else "failed | -"
-        lines.append(f"| {tool} | {f'{size} MB' if size else 'stream'} | {shown} | {len(ok)}/{len(v)} |")
+        cs = [r.get("cpu_sender_cores") for r in v if r.get("cpu_sender_cores") is not None]
+        cr = [r.get("cpu_receiver_cores") for r in v if r.get("cpu_receiver_cores") is not None]
+        cpu = f"{statistics.median(cs):.2f} / {statistics.median(cr):.2f}" if cs and cr else "-"
+        lines.append(f"| {tool} | {KIND[tool]} | {f'{size} MB' if size else 'stream'} | {shown} | "
+                     f"{len(ok)}/{len(v)} | {cpu} |")
     lines.append("")
+    stats = [r for r in rows if r["tool"] == "sct" and r.get("sct_sent_packets")]
+    if stats:
+        lines += ["sct QUIC counters (median over sct transfers):", ""]
+        def m(key):
+            vals = [r[key] for r in stats if isinstance(r.get(key), (int, float))]
+            return statistics.median(vals) if vals else None
+        sent, lost = m("sct_sent_packets"), m("sct_lost_packets")
+        dg, ios = m("sct_udp_tx_datagrams"), m("sct_udp_tx_ios")
+        lines += [
+            f"- RTT {m('sct_rtt_ms'):.1f} ms, congestion window {m('sct_cwnd_bytes') / 1e6:.1f} MB, "
+            f"MTU {m('sct_mtu'):.0f} B, parallel streams {m('sct_parallel'):.0f}",
+            f"- lost packets {lost:.0f} of {sent:.0f} ({100 * lost / sent:.2f} %), "
+            f"congestion events {m('sct_congestion_events'):.0f}",
+            f"- UDP datagrams per send call {dg / ios:.1f} (1.0 = no GSO batching)" if ios else "- no UDP send counts",
+            "",
+        ]
     for size in sorted({s for _, s in cells if s}):
-        a, b = med.get(("sct", size)), med.get(("rsync", size))
-        if a and b:
-            lines.append(f"- {size} MB: sct reached {a / b:.1f}x the goodput of rsync over SSH.")
+        a = med.get(("sct", size))
+        for other, label in (("tls-file", "TLS over TCP"), ("tcp-file", "plain TCP"), ("rsync", "rsync over SSH")):
+            b = med.get((other, size))
+            if a and b:
+                lines.append(f"- {size} MB: sct reached {a / b:.2f}x the goodput of {label} (same file, disk to disk).")
     lines += ["", "Aspera was not measured. Do not quote these numbers as a comparison with it."]
     return "\n".join(lines) + "\n"
 
@@ -257,6 +349,7 @@ def cleanup(sender, receiver):
         try:
             host.run(
                 f"pkill -f '[s]ct-bench/sct' || true; pkill -f '[i]perf3 -s -p {IPERF_PORT}' || true; "
+                f"pkill -f '[s]ocat .*{FILE_PORT}' || true; "
                 f"rm -rf ~/{DIR}; "
                 f"if [ -f ~/.ssh/authorized_keys ]; then sed -i '/{KEY_MARK}$/d' ~/.ssh/authorized_keys; fi",
                 check=False, timeout=60)
@@ -322,7 +415,9 @@ def main():
             cleanup(sender, receiver)
 
     with open(f"{out}/results.csv", "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=["run", "tool", "size_mb", "mbit_s", "error"])
+        fields = ["run", "tool", "size_mb", "mbit_s", "error"]
+        fields += sorted({k for r in rows for k in r} - set(fields))
+        w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
         w.writerows(rows)
     with open(f"{out}/environment.json", "w") as f:

@@ -336,6 +336,12 @@ impl SctConnection {
     pub fn congestion_window(&self) -> u64 {
         self.connection.stats().path.cwnd
     }
+
+    /// Quinn's counters for this connection: RTT, congestion window, losses, UDP datagrams
+    /// and send/receive system calls (datagrams per call shows whether GSO/GRO batch).
+    pub fn stats(&self) -> quinn::ConnectionStats {
+        self.connection.stats()
+    }
 }
 
 fn sct_home_dir() -> PathBuf {

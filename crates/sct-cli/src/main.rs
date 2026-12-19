@@ -124,6 +124,7 @@ async fn main() -> Result<()> {
                 ..Default::default()
             })?;
             let conn = ep.connect(parsed.addr, &parsed.server_name).await?;
+            let stats_conn = conn.clone();
             let selected = select_compression(&file_or_dir, compression)?;
             let sender = FileSender::new(
                 conn,
@@ -150,6 +151,29 @@ async fn main() -> Result<()> {
             );
             let _ = resume; // sender always honors ManifestAck; pair with `sct recv --resume`
             sender.send(&file_or_dir).await?;
+            if as_json {
+                // Final line: connection counters, for diagnosing throughput (see infra/bench).
+                let st = stats_conn.stats();
+                println!(
+                    "{}",
+                    json!({
+                        "final": true,
+                        "rtt_ms": st.path.rtt.as_secs_f64() * 1000.0,
+                        "cwnd_bytes": st.path.cwnd,
+                        "congestion_events": st.path.congestion_events,
+                        "sent_packets": st.path.sent_packets,
+                        "lost_packets": st.path.lost_packets,
+                        "lost_bytes": st.path.lost_bytes,
+                        "mtu": st.path.current_mtu,
+                        "udp_tx_datagrams": st.udp_tx.datagrams,
+                        "udp_tx_bytes": st.udp_tx.bytes,
+                        "udp_tx_ios": st.udp_tx.ios,
+                        "udp_rx_datagrams": st.udp_rx.datagrams,
+                        "udp_rx_ios": st.udp_rx.ios,
+                        "parallel": parallel
+                    })
+                );
+            }
             if !quiet && !as_json {
                 bar.finish_with_message("transfer completed");
             }
