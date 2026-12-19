@@ -76,7 +76,11 @@ fn throughput_sse(c: &mut Criterion) {
                         .expect("send");
                 }
                 for _ in 0..1000 {
-                    let _ = stream.next().await.expect("item").expect("ok");
+                    let _ = timeout(Duration::from_secs(10), stream.next())
+                        .await
+                        .expect("no event within 10 s")
+                        .expect("item")
+                        .expect("ok");
                 }
                 let eps = 1000.0 / started.elapsed().as_secs_f64().max(0.000_001);
                 write_result_artifact("1sub_1000events", eps, "sse");
@@ -100,7 +104,11 @@ fn throughput_quic_and_datagram(c: &mut Criterion) {
                         .expect("send");
                 }
                 for _ in 0..1000 {
-                    let _ = stream.next().await.expect("item").expect("ok");
+                    let _ = timeout(Duration::from_secs(10), stream.next())
+                        .await
+                        .expect("no event within 10 s")
+                        .expect("item")
+                        .expect("ok");
                 }
             });
         })
@@ -149,7 +157,11 @@ fn throughput_with_scientific_cc(c: &mut Criterion) {
                         .expect("send");
                 }
                 for _ in 0..1000 {
-                    let _ = stream.next().await.expect("item").expect("ok");
+                    let _ = timeout(Duration::from_secs(10), stream.next())
+                        .await
+                        .expect("no event within 10 s")
+                        .expect("item")
+                        .expect("ok");
                 }
                 let eps = 1000.0 / started.elapsed().as_secs_f64().max(0.000_001);
                 write_result_artifact("scientific_cc_1000events", eps, "quic-stream");
