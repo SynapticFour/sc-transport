@@ -1,0 +1,7 @@
+date_utc=2026-12-19T17:25:24Z
+vm_size=2cpu
+arch=x86_64
+provider=vultr
+sender_location=fra
+sender_commit=cd789ad008aef57b91b606d37e2edf871e15a153
+sender_kernel=6.8.0-155-generic
