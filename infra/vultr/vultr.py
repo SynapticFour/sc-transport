@@ -200,8 +200,9 @@ def inspect(args):
             groups.add(i["firewall_group_id"])
     for g in groups:
         for r in listing(f"/firewalls/{g}/rules", "firewall_rules"):
+            source = "anywhere" if r.get("subnet_size") == 0 else f"one host (/{r.get('subnet_size')})"
             print(f"  rule {r.get('ip_type')} {r.get('protocol')} port={r.get('port')} "
-                  f"from {r.get('subnet')}/{r.get('subnet_size')} action={r.get('action')}")
+                  f"from {source} action={r.get('action')}")
 
 
 def age_hours(item):
