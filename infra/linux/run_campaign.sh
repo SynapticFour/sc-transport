@@ -41,12 +41,27 @@ transfer() { # name size_mib
 }
 
 cargo build --release -p sc-transport --features "$FEATURES" --tests >/dev/null
+cargo build --release -p sct-cli >/dev/null
+export PATH="/opt/sct/target/release:$PATH"
+
+# Shaping sanity check: with a 20 Mbit/s cap on lo, 16 MiB of random data must take at least
+# ~6.7 s. If it is faster, the shaping does not reach sct's traffic and no number below counts.
+shape rate 20mbit
+ms="$(transfer shaping-check 16)"
+shape_off
+echo "shaping-check 16MiB at 20mbit: elapsed_ms=$ms" | tee "$OUT/shaping-check.txt"
+case "$ms" in
+  FAIL) echo "STOP: transfer failed under shaping"; exit 1 ;;
+  *) [ "$ms" -ge 6000 ] || { echo "STOP: 16 MiB at 20 Mbit/s took ${ms} ms; shaping does not apply"; exit 1; } ;;
+esac
 
 for run in $(seq 1 "$RUNS"); do
   echo "== run $run/$RUNS: netem matrix (good, bad, very-bad)"
   cargo run --release -p sct-bench -- netem-matrix --interface lo --profile all \
-    --sizes-mib 16,256,1024 --output-json "$OUT/run-$run-netem-matrix.json"
+    --sizes-mib "${SCT_CAMPAIGN_SIZES_MIB:-16,256}" --output-json "$OUT/run-$run-netem-matrix.json"
 
+  # Note: datagram_fallback_trigger forces fallback through its payload; a PASS shows the
+  # fallback path works under this loss, not that the loss caused it.
   echo "== run $run/$RUNS: loss and fallback tests under kernel netem"
   for loss in 5 15 20; do
     shape loss "${loss}%"
@@ -62,8 +77,11 @@ for run in $(seq 1 "$RUNS"); do
   echo "== run $run/$RUNS: latency and throughput benches without and with netem"
   for mode in plain shaped; do
     [ "$mode" = shaped ] && shape delay 50ms 5ms loss 1%
-    cargo bench -p sc-transport --features "$FEATURES" --bench latency --bench throughput \
-      > "$OUT/run-$run-bench-$mode.log" 2>&1 && echo "bench $mode done" || echo "bench $mode FAIL"
+    # Short criterion settings and a hard timeout: in the 2026-12-19 run the benches never ended.
+    timeout 20m cargo bench -p sc-transport --features "$FEATURES" --bench latency --bench throughput \
+      -- --warm-up-time 1 --measurement-time 5 --sample-size 10 \
+      > "$OUT/run-$run-bench-$mode.log" 2>&1 && echo "bench $mode done" \
+      || echo "bench $mode FAIL or TIMEOUT (exit $?)"
     shape_off
   done
 

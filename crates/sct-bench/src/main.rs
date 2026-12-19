@@ -291,20 +291,30 @@ fn run_transfer_case(
 
     let recv_proc = start_receiver(port, &recv_dir)?;
     thread::sleep(Duration::from_millis(400));
+    // The clock stops when the receiver has the whole file, not when the sender exits.
     let started = Instant::now();
     run_sender(&send_file, port)?;
-    let duration_s = started.elapsed().as_secs_f64().max(0.000_001);
     wait_receiver(recv_proc)?;
+    let duration_s = started.elapsed().as_secs_f64().max(0.000_001);
     let recv_size = first_file_size(&recv_dir)?;
     Ok((duration_s, sent_size, recv_size))
 }
 
+/// Writes `size_mib` MiB of incompressible bytes (xorshift64, fixed seed, so runs are repeatable).
+/// A constant fill compresses to almost nothing and made shaped transfers look faster than the
+/// configured rate limit.
 fn write_test_file(path: &Path, size_mib: usize) -> Result<()> {
     let mut f = File::create(path)?;
-    let total_bytes = size_mib * 1024 * 1024;
-    let mut remaining = total_bytes;
-    let chunk = vec![0x5Au8; 1024 * 1024];
+    let mut remaining = size_mib * 1024 * 1024;
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15 ^ size_mib as u64;
+    let mut chunk = vec![0u8; 1024 * 1024];
     while remaining > 0 {
+        for word in chunk.chunks_exact_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            word.copy_from_slice(&state.to_le_bytes());
+        }
         let n = remaining.min(chunk.len());
         f.write_all(&chunk[..n])?;
         remaining -= n;
@@ -312,8 +322,17 @@ fn write_test_file(path: &Path, size_mib: usize) -> Result<()> {
     Ok(())
 }
 
+/// The `sct` binary next to this `sct-bench` binary, so the matrix measures the same build
+/// profile (release under `cargo run --release`), not a debug build.
+fn sct_binary() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("sct")))
+        .unwrap_or_else(|| PathBuf::from("target/release/sct"))
+}
+
 fn start_receiver(port: u16, output_dir: &Path) -> Result<Child> {
-    Command::new("target/debug/sct")
+    Command::new(sct_binary())
         .arg("recv")
         .arg("--port")
         .arg(port.to_string())
@@ -327,10 +346,12 @@ fn start_receiver(port: u16, output_dir: &Path) -> Result<Child> {
 }
 
 fn run_sender(send_file: &Path, port: u16) -> Result<()> {
-    let out = Command::new("target/debug/sct")
+    let out = Command::new(sct_binary())
         .arg("send")
         .arg(send_file)
         .arg(format!("sct://127.0.0.1:{port}"))
+        .arg("--compression")
+        .arg("none")
         .arg("--quiet")
         .output()?;
     if !out.status.success() {
@@ -366,8 +387,11 @@ fn first_file_size(dir: &Path) -> Result<u64> {
 
 fn ensure_sct_binary_exists() -> Result<()> {
     let mut build = Command::new("cargo");
+    build.arg("build");
+    if !cfg!(debug_assertions) {
+        build.arg("--release");
+    }
     build
-        .arg("build")
         .arg("-p")
         .arg("sct-cli")
         .stdout(Stdio::null())
