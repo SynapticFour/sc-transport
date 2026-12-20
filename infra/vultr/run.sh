@@ -48,10 +48,35 @@ trap finish EXIT
 trap 'exit 130' INT TERM
 
 ssh-keygen -q -t ed25519 -N "" -C sct-bench -f "$work/key"
-python3 infra/vultr/vultr.py up "${common[@]}" --key "$work/key.pub" --state "$state" \
-  --run "${RUN_TAG:-run-$(date -u +%s)}"
+run_tag="${RUN_TAG:-run-$(date -u +%s)}"
 
 field() { python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["servers"]; print(eval(sys.argv[2],{"s":s}))' "$state" "$1"; }
+
+# True when TCP 22 answers on every server within $1 seconds.
+all_reachable() {
+  local deadline=$((SECONDS + $1)) ip
+  for ip in $(field '" ".join(x["ip"] for x in s)'); do
+    until timeout 5 bash -c "exec 3<>/dev/tcp/$ip/22" 2>/dev/null; do
+      [ "$SECONDS" -lt "$deadline" ] || return 1
+      sleep 5
+    done
+  done
+}
+
+# About 1 in 3 fresh Vultr servers so far (2026-12-19/20) never answered on port 22,
+# although status, power, firewall rule and OS were fine. Replace the set once.
+for attempt in 1 2; do
+  python3 infra/vultr/vultr.py up "${common[@]}" --key "$work/key.pub" --state "$state" \
+    --run "$run_tag-$attempt"
+  if all_reachable 420; then
+    break
+  fi
+  echo "== port 22 not reachable on a server after 7 minutes (attempt $attempt)"
+  python3 infra/vultr/vultr.py inspect --state "$state" || true
+  python3 infra/vultr/vultr.py down --state "$state"
+  rm -f "$state"
+  [ "$attempt" -lt 2 ] || { echo "giving up: no SSH on fresh servers twice" >&2; exit 1; }
+done
 
 if [ "$MODE" = campaign ]; then
   export SCT_STATE="$work/wan.env" SCT_SSH_KEY="$work/key" PROVIDER=vultr SENDER_LOCATION="$FROM"
