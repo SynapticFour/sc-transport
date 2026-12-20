@@ -261,6 +261,11 @@ fn apply_sparq_quinn_transport(
     transport.max_concurrent_bidi_streams(config.max_concurrent_streams.into());
     transport.max_concurrent_uni_streams((config.max_concurrent_streams.saturating_mul(4)).into());
     transport.congestion_controller_factory(congestion_factory_from_env());
+    // Experiment switch: SCT_GSO=0 sends every datagram with its own syscall instead of GSO
+    // batches (~9 datagrams per send), to test whether bursts are policed outside the host.
+    if std::env::var("SCT_GSO").is_ok_and(|v| v == "0") {
+        transport.enable_segmentation_offload(false);
+    }
     transport.keep_alive_interval(Some(Duration::from_secs(
         config.keep_alive_interval_secs as u64,
     )));

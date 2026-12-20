@@ -46,7 +46,8 @@ GAIN_ENV = {"cwnd": "SCT_CC_CWND_GAIN", "startup": "SCT_CC_STARTUP_GAIN", "drain
 
 
 def parse_variants(spec):
-    """'bbr cubic sci/cwnd=1.0' -> {'sct-bbr': 'SCT_CC=bbr', ..., 'sct-sci-cwnd1.0': 'SCT_CC=sci SCT_CC_CWND_GAIN=1.0'}"""
+    """'bbr cubic sci/cwnd=1.0 sci/nogso' -> {'sct-bbr': 'SCT_CC=bbr', ...,
+    'sct-sci-cwnd1.0': 'SCT_CC=sci SCT_CC_CWND_GAIN=1.0', 'sct-sci-nogso': 'SCT_CC=sci SCT_GSO=0'}"""
     out = {}
     for token in spec.split():
         cc, *gains = token.split("/")
@@ -55,6 +56,11 @@ def parse_variants(spec):
         env = [f"SCT_CC={cc}"]
         name = f"sct-{cc}"
         for g in gains:
+            if g == "nogso":
+                # One datagram per send call instead of GSO batches (SCT_GSO=0).
+                env.append("SCT_GSO=0")
+                name += "-nogso"
+                continue
             key, _, val = g.partition("=")
             if key not in GAIN_ENV or not val or cc != "sci":
                 raise SystemExit(f"--sct-variants: {g!r} (gains: {', '.join(GAIN_ENV)}; only for sci)")
