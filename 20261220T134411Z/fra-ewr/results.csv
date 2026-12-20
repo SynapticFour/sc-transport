@@ -1,0 +1,7 @@
+run,tool,size_mb,mbit_s,error
+1,tcp-cubic-1,0,1944.9,
+1,tcp-cubic-8,0,4757.5,
+1,tcp-bbr-1,0,1987.0,
+2,tcp-cubic-1,0,1910.5,
+2,tcp-cubic-8,0,5189.3,
+2,tcp-bbr-1,0,1963.8,

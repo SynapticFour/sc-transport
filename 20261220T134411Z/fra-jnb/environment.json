@@ -1,0 +1,77 @@
+{
+  "date_utc": "2026-12-20 13:50 UTC",
+  "commit": "63c4e289490619935662c1bec22f79a30c103d68",
+  "provider": "Vultr vc2-2c-4gb",
+  "sender": {
+    "kernel": "6.8.0-155-generic",
+    "cpus": "2",
+    "ram_mb": "3910"
+  },
+  "receiver": {
+    "kernel": "6.8.0-155-generic",
+    "cpus": "2",
+    "ram_mb": "3910"
+  },
+  "sender_location": "Frankfurt, DE",
+  "receiver_location": "Johannesburg, ZA",
+  "sizes_mb": [
+    100,
+    1000
+  ],
+  "repeats": 2,
+  "path": {
+    "ping_avg_ms": null,
+    "udp_offered_mbit_s": 300,
+    "udp_loss_percent": 0,
+    "udp_ladder": [
+      {
+        "offered_mbit_s": 300,
+        "flows": 1,
+        "sent_mbit_s": 300.0,
+        "loss_percent": 0.05,
+        "received_mbit_s": 299.9,
+        "jitter_ms": 0.025
+      },
+      {
+        "offered_mbit_s": 500,
+        "flows": 1,
+        "sent_mbit_s": 499.9,
+        "loss_percent": 0.52,
+        "received_mbit_s": 497.3,
+        "jitter_ms": 0.023
+      },
+      {
+        "offered_mbit_s": 700,
+        "flows": 1,
+        "sent_mbit_s": 594.2,
+        "loss_percent": 2.02,
+        "received_mbit_s": 582.2,
+        "jitter_ms": 0.022
+      },
+      {
+        "offered_mbit_s": 900,
+        "flows": 1,
+        "sent_mbit_s": 601.0,
+        "loss_percent": 5.56,
+        "received_mbit_s": 567.6,
+        "jitter_ms": 0.026
+      },
+      {
+        "offered_mbit_s": 1200,
+        "flows": 1,
+        "sent_mbit_s": 591.6,
+        "loss_percent": 2.9,
+        "received_mbit_s": 574.4,
+        "jitter_ms": 0.022
+      },
+      {
+        "offered_mbit_s": 1200,
+        "flows": 4,
+        "sent_mbit_s": 642.5,
+        "loss_percent": 0.02,
+        "received_mbit_s": 642.4,
+        "jitter_ms": 0.081
+      }
+    ]
+  }
+}
