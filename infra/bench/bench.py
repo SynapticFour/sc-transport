@@ -36,8 +36,33 @@ FILE_PORT = 9411
 IPERF_PORT = 5201
 DIR = "sct-bench"  # in the SSH user's home on both hosts
 KEY_MARK = "sct-bench-temporary"
-FILE_TOOLS = ("sct", "tls-file", "tcp-file", "rsync")
-TOOLS = FILE_TOOLS + ("tcp-cubic-1", "tcp-cubic-8", "tcp-bbr-1")
+FILE_TOOLS = ["sct", "tls-file", "tcp-file", "rsync"]
+TOOLS = FILE_TOOLS + ["tcp-cubic-1", "tcp-cubic-8", "tcp-bbr-1"]
+# Extra sct runs with another congestion controller or other SciBBR gains (--sct-variants):
+# tool name -> environment for `sct send` (see congestion_factory_from_env in sct-core).
+SCT_VARIANTS = {}
+NETEM_DEV = "dev=$(ip -o route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == \"dev\") print $(i + 1)}')"
+GAIN_ENV = {"cwnd": "SCT_CC_CWND_GAIN", "startup": "SCT_CC_STARTUP_GAIN", "drain": "SCT_CC_DRAIN_GAIN"}
+
+
+def parse_variants(spec):
+    """'bbr cubic sci/cwnd=1.0' -> {'sct-bbr': 'SCT_CC=bbr', ..., 'sct-sci-cwnd1.0': 'SCT_CC=sci SCT_CC_CWND_GAIN=1.0'}"""
+    out = {}
+    for token in spec.split():
+        cc, *gains = token.split("/")
+        if cc not in ("sci", "bbr", "cubic", "newreno"):
+            raise SystemExit(f"--sct-variants: unknown controller {cc!r}")
+        env = [f"SCT_CC={cc}"]
+        name = f"sct-{cc}"
+        for g in gains:
+            key, _, val = g.partition("=")
+            if key not in GAIN_ENV or not val or cc != "sci":
+                raise SystemExit(f"--sct-variants: {g!r} (gains: {', '.join(GAIN_ENV)}; only for sci)")
+            float(val)
+            env.append(f"{GAIN_ENV[key]}={val}")
+            name += f"-{key}{val}"
+        out[name] = " ".join(env)
+    return out
 # What each tool does, so the report never compares unlike things without saying so.
 KIND = {
     "sct": "file, encrypted (QUIC/TLS 1.3)", "tls-file": "file, encrypted (TCP/TLS)",
@@ -45,6 +70,12 @@ KIND = {
     "tcp-cubic-1": "memory, plain TCP", "tcp-cubic-8": "memory, plain TCP, 8 streams",
     "tcp-bbr-1": "memory, plain TCP",
 }
+
+
+def kind(tool):
+    if tool in SCT_VARIANTS:
+        return f"file, encrypted (QUIC/TLS 1.3), {SCT_VARIANTS[tool]}"
+    return KIND[tool]
 
 
 def log(msg):
@@ -231,8 +262,10 @@ def start_file_listener(receiver, tool, name, timeout):
 
 def transfer(tool, sender, receiver, name, size_mb, digest, timeout, extra):
     """Moves one file and returns its goodput in Mbit/s; fills `extra` with CPU and sct counters."""
-    if tool == "sct":
+    if tool.startswith("sct"):
         cmd = f"./sct send {name} sct://{receiver.addr}:{SCT_PORT} --compression none --json"
+        if tool in SCT_VARIANTS:
+            cmd = f"env {SCT_VARIANTS[tool]} {cmd}"  # timed() runs it under timeout(1)
     elif tool in ("tcp-file", "tls-file"):
         start_file_listener(receiver, tool, name, timeout)
         peer = f"TCP:{receiver.addr}:{FILE_PORT}"
@@ -252,7 +285,7 @@ def transfer(tool, sender, receiver, name, size_mb, digest, timeout, extra):
     extra["cpu_receiver_cores"] = cores_used(before[1], after[1])
     for side, i in (("send", 0), ("recv", 1)):
         extra.update({f"{side}_{k}": v for k, v in snmp_delta(before[i], after[i]).items()})
-    if tool == "sct":
+    if tool.startswith("sct"):
         last = sender.run(f"cd ~/{DIR}; grep '\"final\"' cmd.log | tail -1", check=False)
         try:
             extra.update({f"sct_{k}": v for k, v in json.loads(last).items() if k != "final"})
@@ -325,6 +358,8 @@ def summarize(rows, env):
         f"ping {env['path'].get('ping_avg_ms') or '?'} ms, "
         f"UDP loss at {env['path'].get('udp_offered_mbit_s', '?')} Mbit/s: "
         f"{env['path'].get('udp_loss_percent', '?')} %", "",
+        *([f"**netem on the sender for all transfers: `{env['netem_on_sender']}`** (on top of the real path).", ""]
+          if env.get("netem_on_sender") else []),
         "Median goodput. File rows: same random file, disk to disk, clock stops when the receiver "
         "has it all. Memory rows: iperf3, 10 s, what the path gives plain TCP. "
         "CPU: cores busy on sender/receiver during the transfer (whole host).", "",
@@ -337,12 +372,14 @@ def summarize(rows, env):
         cs = [r.get("cpu_sender_cores") for r in v if r.get("cpu_sender_cores") is not None]
         cr = [r.get("cpu_receiver_cores") for r in v if r.get("cpu_receiver_cores") is not None]
         cpu = f"{statistics.median(cs):.2f} / {statistics.median(cr):.2f}" if cs and cr else "-"
-        lines.append(f"| {tool} | {KIND[tool]} | {f'{size} MB' if size else 'stream'} | {shown} | "
+        lines.append(f"| {tool} | {kind(tool)} | {f'{size} MB' if size else 'stream'} | {shown} | "
                      f"{len(ok)}/{len(v)} | {cpu} |")
     lines.append("")
-    stats = [r for r in rows if r["tool"] == "sct" and r.get("sct_sent_packets")]
-    if stats:
-        lines += ["sct QUIC counters (median over sct transfers):", ""]
+    for sct_tool in [t for t in TOOLS if t.startswith("sct")]:
+        stats = [r for r in rows if r["tool"] == sct_tool and r.get("sct_sent_packets")]
+        if not stats:
+            continue
+        lines += [f"{sct_tool} QUIC counters (median over its transfers):", ""]
         def m(key):
             vals = [r[key] for r in stats if isinstance(r.get(key), (int, float))]
             return statistics.median(vals) if vals else None
@@ -411,8 +448,16 @@ def main():
     p.add_argument("--provider", default="own hosts")
     p.add_argument("--sender-location", default="sender")
     p.add_argument("--receiver-location", default="receiver")
+    p.add_argument("--sct-variants", default="",
+                   help="extra sct runs, space separated: bbr cubic newreno sci/cwnd=1.0/startup=1.5")
+    p.add_argument("--netem", default="",
+                   help="tc netem spec applied to the sender's outgoing interface during all transfers, "
+                        "e.g. 'loss 1%%' (random loss on top of the real path)")
     args = p.parse_args()
     args.sizes = [int(s) for s in args.sizes.split(",")]
+    SCT_VARIANTS.update(parse_variants(args.sct_variants))
+    FILE_TOOLS[1:1] = list(SCT_VARIANTS)
+    TOOLS[1:1] = list(SCT_VARIANTS)
     out = args.out or f"wan-results/{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
     os.makedirs(out, exist_ok=True)
 
@@ -444,8 +489,16 @@ def main():
                 "path": path_facts(args, sender, receiver),
             }
             log(f"path: {env['path']}")
+            if args.netem:
+                # Random impairment on top of the real path, for every tool alike. limit: netem's
+                # default queue of 1000 packets would itself drop at high rates.
+                sender.run(f"{NETEM_DEV}; sudo tc qdisc replace dev \"$dev\" root netem limit 100000 {args.netem}")
+                env["netem_on_sender"] = args.netem
+                log(f"netem on sender: {args.netem}")
             measure(args, sender, receiver, rows)
         finally:
+            if args.netem:
+                sender.run(f"{NETEM_DEV}; sudo tc qdisc del dev \"$dev\" root", check=False)
             cleanup(sender, receiver)
 
     with open(f"{out}/results.csv", "w", newline="") as f:

@@ -223,13 +223,44 @@ fn suggested_socket_buffer_bytes(config: &TransportConfig) -> u64 {
 const STREAM_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
 const CONNECTION_WINDOW_BYTES: u32 = 64 * 1024 * 1024;
 
+/// Congestion controller for this endpoint. Default: SciBBR with its built-in gains.
+///
+/// For experiments (infra/bench `--sct-variants`), without a rebuild:
+/// - `SCT_CC=sci|bbr|cubic|newreno` picks SciBBR or one of quinn's controllers;
+/// - `SCT_CC_CWND_GAIN`, `SCT_CC_STARTUP_GAIN`, `SCT_CC_DRAIN_GAIN` override SciBBR's gains.
+///
+/// Unknown values fall back to the default and say so on stderr.
+fn congestion_factory_from_env() -> Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> {
+    let choice = std::env::var("SCT_CC").unwrap_or_default();
+    match choice.as_str() {
+        "bbr" => return Arc::new(quinn::congestion::BbrConfig::default()),
+        "cubic" => return Arc::new(quinn::congestion::CubicConfig::default()),
+        "newreno" => return Arc::new(quinn::congestion::NewRenoConfig::default()),
+        "" | "sci" => {}
+        other => eprintln!("SCT_CC={other} unknown; using sci"),
+    }
+    let mut cfg = SciBbrConfig::default();
+    let gain = |name: &str, slot: &mut f64| {
+        if let Ok(v) = std::env::var(name) {
+            match v.parse::<f64>() {
+                Ok(x) if x.is_finite() && x > 0.0 => *slot = x,
+                _ => eprintln!("{name}={v} is not a positive number; ignored"),
+            }
+        }
+    };
+    gain("SCT_CC_CWND_GAIN", &mut cfg.cwnd_gain);
+    gain("SCT_CC_STARTUP_GAIN", &mut cfg.startup_gain);
+    gain("SCT_CC_DRAIN_GAIN", &mut cfg.drain_gain);
+    Arc::new(cfg)
+}
+
 fn apply_sparq_quinn_transport(
     transport: &mut quinn::TransportConfig,
     config: &TransportConfig,
 ) -> Result<()> {
     transport.max_concurrent_bidi_streams(config.max_concurrent_streams.into());
     transport.max_concurrent_uni_streams((config.max_concurrent_streams.saturating_mul(4)).into());
-    transport.congestion_controller_factory(Arc::new(SciBbrConfig::default()));
+    transport.congestion_controller_factory(congestion_factory_from_env());
     transport.keep_alive_interval(Some(Duration::from_secs(
         config.keep_alive_interval_secs as u64,
     )));
