@@ -299,7 +299,7 @@ def transfer(tool, sender, receiver, name, size_mb, digest, timeout, extra):
 
 def measure(args, sender, receiver, rows):
     digests = {}
-    for size in args.sizes:
+    for size in ([] if args.probe_only else args.sizes):
         digests[size] = sender.run(
             f"cd ~/{DIR}; head -c {size}000000 /dev/urandom > {size}mb.bin; "
             f"sha256sum {size}mb.bin | cut -d' ' -f1"
@@ -322,7 +322,7 @@ def measure(args, sender, receiver, rows):
 
     # Interleaved, so a change of the path during the test hits every tool alike.
     for run in range(1, args.repeats + 1):
-        for size in args.sizes:
+        for size in ([] if args.probe_only else args.sizes):
             for tool in FILE_TOOLS:
                 record(run, tool, size, lambda extra: transfer(
                     tool, sender, receiver, f"{size}mb.bin", size, digests[size], args.timeout, extra))
@@ -341,6 +341,26 @@ def path_facts(args, sender, receiver):
         facts["udp_loss_percent"] = round(udp["lost_percent"], 2)
     except (RuntimeError, KeyError) as err:
         facts["udp_probe_error"] = str(err).replace(receiver.addr, "HOST")
+    # UDP ceiling: offer rising rates for 10 s each and see where loss starts. One flow, then
+    # four flows at the top rate, to tell a per-flow limit from a per-host one. 1400-byte
+    # datagrams, about what QUIC sends.
+    ladder = []
+    steps = [(r, 1) for r in args.udp_ladder] + ([(args.udp_ladder[-1], 4)] if args.udp_ladder else [])
+    for rate, flows in steps:
+        step = {"offered_mbit_s": rate, "flows": flows}
+        try:
+            end = iperf(sender, receiver, f"-u -l 1400 -b {rate // flows}M -P {flows} -t 10")
+            total = end["sum"]
+            step["sent_mbit_s"] = round(total["bits_per_second"] / 1e6, 1)
+            step["loss_percent"] = round(total["lost_percent"], 2)
+            step["received_mbit_s"] = round(step["sent_mbit_s"] * (1 - step["loss_percent"] / 100), 1)
+            step["jitter_ms"] = round(total.get("jitter_ms", 0), 3)
+        except (RuntimeError, KeyError) as err:
+            step["error"] = str(err).replace(receiver.addr, "HOST")
+        log(f"udp ladder {rate} Mbit/s x{flows}: {step}")
+        ladder.append(step)
+    if ladder:
+        facts["udp_ladder"] = ladder
     return facts
 
 
@@ -363,6 +383,25 @@ def summarize(rows, env):
         "Median goodput. File rows: same random file, disk to disk, clock stops when the receiver "
         "has it all. Memory rows: iperf3, 10 s, what the path gives plain TCP. "
         "CPU: cores busy on sender/receiver during the transfer (whole host).", "",
+    ]
+    ladder = env["path"].get("udp_ladder") or []
+    if ladder:
+        lines += [
+            "UDP ladder: iperf3, 10 s per step, 1400-byte datagrams. Loss that starts at one rate and "
+            "grows with it, while TCP gets more, points at a UDP limit on the path.", "",
+            "| Offered Mbit/s | Flows | Sent Mbit/s | Received Mbit/s | Loss | Jitter ms |",
+            "|---|---|---|---|---|---|",
+        ]
+        for st in ladder:
+            if "error" in st:
+                lines.append(f"| {st['offered_mbit_s']} | {st['flows']} | failed: {st['error'][:80]} | | | |")
+            else:
+                lines.append(f"| {st['offered_mbit_s']} | {st['flows']} | {st['sent_mbit_s']} | "
+                             f"{st['received_mbit_s']} | {st['loss_percent']} % | {st['jitter_ms']} |")
+        lines.append("")
+    if not rows:
+        return "\n".join(lines) + "\n"
+    lines += [
         "| Tool | Kind | Size | Mbit/s | min-max | runs ok | CPU send/recv (cores) |",
         "|---|---|---|---|---|---|---|",
     ]
@@ -444,6 +483,10 @@ def main():
     p.add_argument("--seconds", type=int, default=10, help="length of each TCP test")
     p.add_argument("--udp-mbit", type=int, default=300, help="rate of the 5 s UDP loss probe")
     p.add_argument("--timeout", type=int, default=900, help="seconds per transfer")
+    p.add_argument("--udp-ladder", default="",
+                   help="UDP rates in Mbit/s for a 10 s loss ladder, e.g. 300,500,700,900 (default: none)")
+    p.add_argument("--probe-only", action="store_true",
+                   help="measure the path (ping, UDP probes) and TCP in memory, but no file transfers")
     p.add_argument("--out", default=None)
     p.add_argument("--provider", default="own hosts")
     p.add_argument("--sender-location", default="sender")
@@ -455,6 +498,7 @@ def main():
                         "e.g. 'loss 1%%' (random loss on top of the real path)")
     args = p.parse_args()
     args.sizes = [int(s) for s in args.sizes.split(",")]
+    args.udp_ladder = [int(r) for r in args.udp_ladder.replace(" ", "").split(",") if r]
     SCT_VARIANTS.update(parse_variants(args.sct_variants))
     FILE_TOOLS[1:1] = list(SCT_VARIANTS)
     TOOLS[1:1] = list(SCT_VARIANTS)

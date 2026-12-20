@@ -33,6 +33,13 @@ on:
       netem:
         description: "tc netem on the sender during all transfers, e.g. 'loss 1%' (empty = none)"
         default: ""
+      udp_ladder:
+        description: "UDP loss ladder in Mbit/s, 10 s per step, e.g. 300,500,700,900 (empty = none)"
+        default: ""
+      probe_only:
+        description: "Only path probes and TCP in memory, no file transfers"
+        type: boolean
+        default: false
   push:
     branches: ["bench/**"]
 
@@ -74,6 +81,8 @@ jobs:
       IN_MAX_USD: ${{ inputs.max_usd }}
       IN_SCT_VARIANTS: ${{ inputs.sct_variants }}
       IN_NETEM: ${{ inputs.netem }}
+      IN_UDP_LADDER: ${{ inputs.udp_ladder }}
+      IN_PROBE_ONLY: ${{ inputs.probe_only && '1' || '' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -92,7 +101,7 @@ jobs:
           . infra/vultr/bench.env
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             MODE="$IN_MODE" FROM="$IN_FROM" TO="$IN_TO" SIZES="$IN_SIZES" REPEATS="$IN_REPEATS" MAX_USD="$IN_MAX_USD"
-            SCT_VARIANTS="$IN_SCT_VARIANTS" NETEM="$IN_NETEM"
+            SCT_VARIANTS="$IN_SCT_VARIANTS" NETEM="$IN_NETEM" UDP_LADDER="$IN_UDP_LADDER" PROBE_ONLY="$IN_PROBE_ONLY"
           fi
           [ "$MODE" = campaign ] && TTL_HOURS=5
           if [ "$MODE" = dry-run ]; then
