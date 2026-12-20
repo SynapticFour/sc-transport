@@ -1,0 +1,27 @@
+{
+  "date_utc": "2026-12-20 05:46 UTC",
+  "commit": "5e59aa6b045e19d75d41ea8cd95ec8e1b6a59e89",
+  "provider": "Vultr vc2-2c-4gb",
+  "sender": {
+    "kernel": "6.8.0-155-generic",
+    "cpus": "2",
+    "ram_mb": "3910"
+  },
+  "receiver": {
+    "kernel": "6.8.0-155-generic",
+    "cpus": "2",
+    "ram_mb": "3910"
+  },
+  "sender_location": "Frankfurt, DE",
+  "receiver_location": "Johannesburg, ZA",
+  "sizes_mb": [
+    100,
+    1000
+  ],
+  "repeats": 3,
+  "path": {
+    "ping_avg_ms": null,
+    "udp_offered_mbit_s": 300,
+    "udp_loss_percent": 0
+  }
+}
