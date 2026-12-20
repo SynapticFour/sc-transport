@@ -180,12 +180,30 @@ def start_receiver(receiver):
     )
 
 
+# Kernel counters read before and after each transfer, from /proc/net/snmp. UDP RcvbufErrors
+# are datagrams the receiver's kernel dropped because the socket buffer was full: loss the
+# sender sees, caused on the host, not in the network. TCP RetransSegs show the TCP tools' loss.
+SNMP = (("Udp", "InDatagrams"), ("Udp", "RcvbufErrors"), ("Udp", "SndbufErrors"), ("Udp", "InErrors"),
+        ("Udp", "OutDatagrams"), ("Tcp", "RetransSegs"), ("Tcp", "OutSegs"))
+
+
 def cpu_snapshot(host):
-    """(busy jiffies, total jiffies, cpus) from /proc/stat."""
-    first, cpus = host.run("head -1 /proc/stat; nproc").splitlines()
+    """(busy jiffies, total jiffies, cpus, {snmp counter: value})."""
+    lines = host.run("head -1 /proc/stat; nproc; grep -E '^(Udp|Tcp):' /proc/net/snmp").splitlines()
+    first, cpus, snmp = lines[0], lines[1], lines[2:]
     v = [int(x) for x in first.split()[1:]]
     idle = v[3] + (v[4] if len(v) > 4 else 0)
-    return sum(v) - idle, sum(v), int(cpus)
+    counters = {}
+    for head, vals in zip(snmp[0::2], snmp[1::2]):
+        proto = head.split(":")[0]
+        for k, x in zip(head.split()[1:], vals.split()[1:]):
+            counters[(proto, k)] = int(x)
+    return sum(v) - idle, sum(v), int(cpus), counters
+
+
+def snmp_delta(before, after):
+    return {f"{proto.lower()}_{key}": after[3].get((proto, key), 0) - before[3].get((proto, key), 0)
+            for proto, key in SNMP}
 
 
 def cores_used(before, after):
@@ -232,6 +250,8 @@ def transfer(tool, sender, receiver, name, size_mb, digest, timeout, extra):
     after = cpu_snapshot(sender), cpu_snapshot(receiver)
     extra["cpu_sender_cores"] = cores_used(before[0], after[0])
     extra["cpu_receiver_cores"] = cores_used(before[1], after[1])
+    for side, i in (("send", 0), ("recv", 1)):
+        extra.update({f"{side}_{k}": v for k, v in snmp_delta(before[i], after[i]).items()})
     if tool == "sct":
         last = sender.run(f"cd ~/{DIR}; grep '\"final\"' cmd.log | tail -1", check=False)
         try:
@@ -334,8 +354,20 @@ def summarize(rows, env):
             f"- lost packets {lost:.0f} of {sent:.0f} ({100 * lost / sent:.2f} %), "
             f"congestion events {m('sct_congestion_events'):.0f}",
             f"- UDP datagrams per send call {dg / ios:.1f} (1.0 = no GSO batching)" if ios else "- no UDP send counts",
-            "",
         ]
+        rb, ind = m("recv_udp_RcvbufErrors"), m("recv_udp_InDatagrams")
+        sb = m("send_udp_SndbufErrors")
+        if rb is not None and ind is not None:
+            lines.append(
+                f"- receiver kernel: {ind:.0f} UDP datagrams in (GRO may merge several), {rb:.0f} dropped for a full socket buffer "
+                f"({100 * rb / max(1, ind + rb):.2f} %); sender SndbufErrors {sb:.0f}. "
+                "Drops here are loss made on the host, not in the network.")
+        lines.append("")
+    tcp = [r for r in rows if r["tool"] in ("tcp-file", "tls-file") and r.get("send_tcp_OutSegs")]
+    if tcp:
+        rs = sorted(100 * r["send_tcp_RetransSegs"] / max(1, r["send_tcp_OutSegs"]) for r in tcp)
+        lines += [f"TCP file transfers: median retransmitted segments {rs[len(rs) // 2]:.2f} % "
+                  "(compare with sct's loss above).", ""]
     for size in sorted({s for _, s in cells if s}):
         a = med.get(("sct", size))
         for other, label in (("tls-file", "TLS over TCP"), ("tcp-file", "plain TCP"), ("rsync", "rsync over SSH")):
