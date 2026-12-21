@@ -244,6 +244,28 @@ DEV_COUNTERS = (
 )
 
 
+def percpu_snapshot(host):
+    """{cpu: (busy jiffies, total jiffies, softirq jiffies)} from /proc/stat."""
+    out = {}
+    for line in host.run("grep -E '^cpu[0-9]+ ' /proc/stat", check=False).splitlines():
+        f = line.split()
+        v = [int(x) for x in f[1:]]
+        idle = v[3] + (v[4] if len(v) > 4 else 0)
+        out[f[0]] = (sum(v) - idle, sum(v), v[6] if len(v) > 6 else 0)
+    return out
+
+
+def busiest_cpu(before, after):
+    """(highest busy share of one CPU, highest softirq share of one CPU) between two snapshots."""
+    busy, soft = [], []
+    for cpu, (b1, t1, s1) in after.items():
+        b0, t0, s0 = before.get(cpu, (b1, t1, s1))
+        if t1 > t0:
+            busy.append((b1 - b0) / (t1 - t0))
+            soft.append((s1 - s0) / (t1 - t0))
+    return (round(max(busy), 2), round(max(soft), 2)) if busy else (None, None)
+
+
 def cpu_snapshot(host):
     """(busy jiffies, total jiffies, cpus, {snmp counter: value})."""
     lines = host.run("head -1 /proc/stat; nproc; grep -E '^(Udp|Tcp):' /proc/net/snmp; " + DEV_COUNTERS).splitlines()
@@ -344,9 +366,13 @@ def transfer(tool, sender, receiver, name, size_mb, digest, timeout, extra):
             f"-o UserKnownHostsFile=./known -o BatchMode=yes' {name} {receiver.target}:{DIR}/in/{name}"
         )
     threads_before = thread_snapshot(receiver)
+    percpu_before = percpu_snapshot(receiver)
     before = cpu_snapshot(sender), cpu_snapshot(receiver)
     seconds = timed(sender, cmd, timeout)
     after = cpu_snapshot(sender), cpu_snapshot(receiver)
+    # A single busy CPU (often the one handling the NIC's packets in softirq) caps the host
+    # long before the whole-host number shows it.
+    extra["recv_max_cpu_busy"], extra["recv_max_cpu_softirq"] = busiest_cpu(percpu_before, percpu_snapshot(receiver))
     if tool.startswith("sct"):
         top, comm, busy = busiest_thread(threads_before, thread_snapshot(receiver))
         if top is not None:
@@ -390,6 +416,8 @@ def measure(args, sender, receiver, rows):
             cpu = f"  cpu {extra['cpu_sender_cores']}/{extra.get('cpu_receiver_cores')} cores"
         if extra.get("recv_top_thread_core") is not None:
             cpu += f"  recv top thread {extra['recv_top_thread_core']} ({extra['recv_top_thread']})"
+        if extra.get("recv_max_cpu_busy") is not None:
+            cpu += f"  recv busiest CPU {extra['recv_max_cpu_busy']} (softirq {extra['recv_max_cpu_softirq']})"
         log(f"run {run} {tool:12} {size:>5} MB  {mbps or 'FAILED ' + error}{cpu}")
 
     # Interleaved, so a change of the path during the test hits every tool alike.
@@ -492,6 +520,8 @@ def summarize(rows, env):
         *([f"**netem on the sender for all transfers: `{env['netem_on_sender']}`** (on top of the real path).", ""]
           if env.get("netem_on_sender") else []),
         *([f"**sender qdisc for all transfers: `{env['sender_qdisc']}`**", ""] if env.get("sender_qdisc") else []),
+        *([f"Receiver NIC rx queues: {env.get('receiver_rx_queues', '?')}"
+           + (f", **RPS on {env['receiver_rps']}**" if env.get("receiver_rps") else ", RPS off"), ""]),
         "Median goodput. File rows: same random file, disk to disk, clock stops when the receiver "
         "has it all. Memory rows: iperf3, 10 s, what the path gives plain TCP. "
         "CPU: cores busy on sender/receiver during the transfer (whole host).", "",
@@ -519,8 +549,8 @@ def summarize(rows, env):
     if not rows:
         return "\n".join(lines) + "\n"
     lines += [
-        "| Tool | Kind | Size | Mbit/s | min-max | runs ok | CPU send/recv (cores) | recv busiest thread |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Tool | Kind | Size | Mbit/s | min-max | runs ok | CPU send/recv (cores) | recv busiest thread | recv busiest CPU (softirq) |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for (tool, size), v in sorted(cells.items(), key=lambda kv: (kv[0][1] == 0, kv[0][1], TOOLS.index(kv[0][0]))):
         ok = [r["mbit_s"] for r in v if r["mbit_s"] != ""]
@@ -530,6 +560,9 @@ def summarize(rows, env):
         cpu = f"{statistics.median(cs):.2f} / {statistics.median(cr):.2f}" if cs and cr else "-"
         tt = [r["recv_top_thread_core"] for r in v if r.get("recv_top_thread_core") not in (None, "")]
         top = f"{statistics.median(tt):.2f} core" if tt else "-"
+        bc = [r["recv_max_cpu_busy"] for r in v if r.get("recv_max_cpu_busy") not in (None, "")]
+        bs = [r["recv_max_cpu_softirq"] for r in v if r.get("recv_max_cpu_softirq") not in (None, "")]
+        top += f" | {statistics.median(bc):.2f} ({statistics.median(bs):.2f})" if bc and bs else " | -"
         lines.append(f"| {tool} | {kind(tool)} | {f'{size} MB' if size else 'stream'} | {shown} | "
                      f"{len(ok)}/{len(v)} | {cpu} | {top} |")
     lines.append("")
@@ -609,6 +642,8 @@ def main():
     p.add_argument("--timeout", type=int, default=900, help="seconds per transfer")
     p.add_argument("--udp-ladder", default="",
                    help="UDP steps for a 10 s loss ladder, RATE[/bBURST][/lBYTES], e.g. 300,500,400/b32,400/l600 (default: none)")
+    p.add_argument("--receiver-rps", action="store_true",
+                   help="enable Receive Packet Steering over all CPUs on the receiver's NIC")
     p.add_argument("--sender-qdisc", default="",
                    help="tc qdisc on the sender's default-route device for all transfers, e.g. fq (ignored with --netem)")
     p.add_argument("--skip-failing", action="store_true",
@@ -664,6 +699,19 @@ def main():
                 "path": path_facts(args, sender, receiver),
             }
             log(f"path: {env['path']}")
+            # Receive queues of the receiver's NIC, and optionally Receive Packet Steering: the
+            # kernel then spreads packet processing over all CPUs instead of the queue's one.
+            rxq = receiver.run(f"{NETEM_DEV}; ls -d /sys/class/net/$dev/queues/rx-* | wc -l", check=False).strip()
+            env["receiver_rx_queues"] = rxq
+            log(f"receiver NIC rx queues: {rxq}")
+            if args.receiver_rps:
+                receiver.sudo(
+                    f"{NETEM_DEV}; mask=$(printf %x $(( (1 << $(nproc)) - 1 ))); "
+                    "echo 32768 > /proc/sys/net/core/rps_sock_flow_entries; "
+                    "for q in /sys/class/net/$dev/queues/rx-*; do echo $mask > $q/rps_cpus; "
+                    "echo 4096 > $q/rps_flow_cnt; done")
+                env["receiver_rps"] = "all CPUs"
+                log("receiver RPS: all CPUs")
             if args.sender_qdisc and not args.netem:
                 # Queue discipline on the sender for every tool alike (e.g. "fq", "pfifo limit 10000").
                 sender.run(f"{NETEM_DEV}; sudo tc qdisc replace dev \"$dev\" root {args.sender_qdisc}")
