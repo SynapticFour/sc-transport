@@ -74,6 +74,14 @@ def parse_variants(spec):
                 env.append(f"SCT_LANES={n}")
                 name += f"-lanes{n}"
                 continue
+            if g.startswith("ack="):
+                # Ask the receiver to ACK every N packets (QUIC ACK frequency, SCT_ACK_FREQ).
+                n = int(g.split("=", 1)[1])
+                if not 1 <= n <= 1000:
+                    raise SystemExit(f"--sct-variants: {g!r} out of range")
+                env.append(f"SCT_ACK_FREQ={n}")
+                name += f"-ack{n}"
+                continue
             if g == "coupled":
                 # One loss-aware window bound shared by all lanes (SCT_CC_COUPLED=1; needs loss=).
                 env.append("SCT_CC_COUPLED=1")
