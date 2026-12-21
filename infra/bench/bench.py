@@ -46,7 +46,8 @@ GAIN_ENV = {"cwnd": "SCT_CC_CWND_GAIN", "startup": "SCT_CC_STARTUP_GAIN", "drain
 
 
 def parse_variants(spec):
-    """'bbr cubic sci/cwnd=1.0' -> {'sct-bbr': 'SCT_CC=bbr', ..., 'sct-sci-cwnd1.0': 'SCT_CC=sci SCT_CC_CWND_GAIN=1.0'}"""
+    """'bbr cubic sci/cwnd=1.0 sci/nogso' -> {'sct-bbr': 'SCT_CC=bbr', ...,
+    'sct-sci-cwnd1.0': 'SCT_CC=sci SCT_CC_CWND_GAIN=1.0', 'sct-sci-nogso': 'SCT_CC=sci SCT_GSO=0'}"""
     out = {}
     for token in spec.split():
         cc, *gains = token.split("/")
@@ -55,6 +56,11 @@ def parse_variants(spec):
         env = [f"SCT_CC={cc}"]
         name = f"sct-{cc}"
         for g in gains:
+            if g == "nogso":
+                # One datagram per send call instead of GSO batches (SCT_GSO=0).
+                env.append("SCT_GSO=0")
+                name += "-nogso"
+                continue
             key, _, val = g.partition("=")
             if key not in GAIN_ENV or not val or cc != "sci":
                 raise SystemExit(f"--sct-variants: {g!r} (gains: {', '.join(GAIN_ENV)}; only for sci)")
@@ -215,13 +221,25 @@ def start_receiver(receiver):
 # are datagrams the receiver's kernel dropped because the socket buffer was full: loss the
 # sender sees, caused on the host, not in the network. TCP RetransSegs show the TCP tools' loss.
 SNMP = (("Udp", "InDatagrams"), ("Udp", "RcvbufErrors"), ("Udp", "SndbufErrors"), ("Udp", "InErrors"),
-        ("Udp", "OutDatagrams"), ("Tcp", "RetransSegs"), ("Tcp", "OutSegs"))
+        ("Udp", "OutDatagrams"), ("Tcp", "RetransSegs"), ("Tcp", "OutSegs"),
+        ("Dev", "QdiscDrops"), ("Dev", "TxDropped"), ("Dev", "RxDropped"))
+# Drops before the wire: packets the sender's qdisc dropped (`tc -s qdisc`, all qdiscs of the
+# default-route device) and the NIC's tx/rx drop counters. A burst larger than the queue is lost
+# here, not in the network.
+# Optional: hosts without iproute2 (the CI selftest container) report no device counters.
+DEV_COUNTERS = (
+    "if command -v ip >/dev/null && command -v tc >/dev/null; then "
+    f"{NETEM_DEV}; "
+    "q=$(tc -s qdisc show dev \"$dev\" | awk '/dropped/ {for (i = 1; i < NF; i++) if ($i == \"dropped\") {v = $(i + 1); sub(\",\", \"\", v); s += v}} END {print s + 0}'); "
+    "echo \"Dev: $q $(cat /sys/class/net/$dev/statistics/tx_dropped) $(cat /sys/class/net/$dev/statistics/rx_dropped)\"; "
+    "else echo NoDev; fi"
+)
 
 
 def cpu_snapshot(host):
     """(busy jiffies, total jiffies, cpus, {snmp counter: value})."""
-    lines = host.run("head -1 /proc/stat; nproc; grep -E '^(Udp|Tcp):' /proc/net/snmp").splitlines()
-    first, cpus, snmp = lines[0], lines[1], lines[2:]
+    lines = host.run("head -1 /proc/stat; nproc; grep -E '^(Udp|Tcp):' /proc/net/snmp; " + DEV_COUNTERS).splitlines()
+    first, cpus, snmp, dev = lines[0], lines[1], lines[2:-1], lines[-1]
     v = [int(x) for x in first.split()[1:]]
     idle = v[3] + (v[4] if len(v) > 4 else 0)
     counters = {}
@@ -229,6 +247,9 @@ def cpu_snapshot(host):
         proto = head.split(":")[0]
         for k, x in zip(head.split()[1:], vals.split()[1:]):
             counters[(proto, k)] = int(x)
+    if dev.startswith("Dev:"):
+        for k, x in zip(("QdiscDrops", "TxDropped", "RxDropped"), dev.split()[1:]):
+            counters[("Dev", k)] = int(x)
     return sum(v) - idle, sum(v), int(cpus), counters
 
 
@@ -299,7 +320,7 @@ def transfer(tool, sender, receiver, name, size_mb, digest, timeout, extra):
 
 def measure(args, sender, receiver, rows):
     digests = {}
-    for size in args.sizes:
+    for size in ([] if args.probe_only else args.sizes):
         digests[size] = sender.run(
             f"cd ~/{DIR}; head -c {size}000000 /dev/urandom > {size}mb.bin; "
             f"sha256sum {size}mb.bin | cut -d' ' -f1"
@@ -321,9 +342,16 @@ def measure(args, sender, receiver, rows):
         log(f"run {run} {tool:12} {size:>5} MB  {mbps or 'FAILED ' + error}{cpu}")
 
     # Interleaved, so a change of the path during the test hits every tool alike.
+    failed_in_run1 = set()
     for run in range(1, args.repeats + 1):
-        for size in args.sizes:
+        if run == 2 and args.skip_failing:
+            failed_in_run1 = {(r["tool"], r["size_mb"]) for r in rows if r["run"] == 1 and r["mbit_s"] == ""}
+            for tool, size in sorted(failed_in_run1):
+                log(f"skipping {tool} {size} MB in later runs: it failed in run 1")
+        for size in ([] if args.probe_only else args.sizes):
             for tool in FILE_TOOLS:
+                if (tool, size) in failed_in_run1:
+                    continue
                 record(run, tool, size, lambda extra: transfer(
                     tool, sender, receiver, f"{size}mb.bin", size, digests[size], args.timeout, extra))
         for tool, extra in (("tcp-cubic-1", "-C cubic"), ("tcp-cubic-8", "-C cubic -P 8"),
@@ -341,6 +369,26 @@ def path_facts(args, sender, receiver):
         facts["udp_loss_percent"] = round(udp["lost_percent"], 2)
     except (RuntimeError, KeyError) as err:
         facts["udp_probe_error"] = str(err).replace(receiver.addr, "HOST")
+    # UDP ceiling: offer rising rates for 10 s each and see where loss starts. One flow, then
+    # four flows at the top rate, to tell a per-flow limit from a per-host one. 1400-byte
+    # datagrams, about what QUIC sends.
+    ladder = []
+    steps = [(r, 1) for r in args.udp_ladder] + ([(args.udp_ladder[-1], 4)] if args.udp_ladder else [])
+    for rate, flows in steps:
+        step = {"offered_mbit_s": rate, "flows": flows}
+        try:
+            end = iperf(sender, receiver, f"-u -l 1400 -b {rate // flows}M -P {flows} -t 10")
+            total = end["sum"]
+            step["sent_mbit_s"] = round(total["bits_per_second"] / 1e6, 1)
+            step["loss_percent"] = round(total["lost_percent"], 2)
+            step["received_mbit_s"] = round(step["sent_mbit_s"] * (1 - step["loss_percent"] / 100), 1)
+            step["jitter_ms"] = round(total.get("jitter_ms", 0), 3)
+        except (RuntimeError, KeyError) as err:
+            step["error"] = str(err).replace(receiver.addr, "HOST")
+        log(f"udp ladder {rate} Mbit/s x{flows}: {step}")
+        ladder.append(step)
+    if ladder:
+        facts["udp_ladder"] = ladder
     return facts
 
 
@@ -360,9 +408,29 @@ def summarize(rows, env):
         f"{env['path'].get('udp_loss_percent', '?')} %", "",
         *([f"**netem on the sender for all transfers: `{env['netem_on_sender']}`** (on top of the real path).", ""]
           if env.get("netem_on_sender") else []),
+        *([f"**sender qdisc for all transfers: `{env['sender_qdisc']}`**", ""] if env.get("sender_qdisc") else []),
         "Median goodput. File rows: same random file, disk to disk, clock stops when the receiver "
         "has it all. Memory rows: iperf3, 10 s, what the path gives plain TCP. "
         "CPU: cores busy on sender/receiver during the transfer (whole host).", "",
+    ]
+    ladder = env["path"].get("udp_ladder") or []
+    if ladder:
+        lines += [
+            "UDP ladder: iperf3, 10 s per step, 1400-byte datagrams. Loss that starts at one rate and "
+            "grows with it, while TCP gets more, points at a UDP limit on the path.", "",
+            "| Offered Mbit/s | Flows | Sent Mbit/s | Received Mbit/s | Loss | Jitter ms |",
+            "|---|---|---|---|---|---|",
+        ]
+        for st in ladder:
+            if "error" in st:
+                lines.append(f"| {st['offered_mbit_s']} | {st['flows']} | failed: {st['error'][:80]} | | | |")
+            else:
+                lines.append(f"| {st['offered_mbit_s']} | {st['flows']} | {st['sent_mbit_s']} | "
+                             f"{st['received_mbit_s']} | {st['loss_percent']} % | {st['jitter_ms']} |")
+        lines.append("")
+    if not rows:
+        return "\n".join(lines) + "\n"
+    lines += [
         "| Tool | Kind | Size | Mbit/s | min-max | runs ok | CPU send/recv (cores) |",
         "|---|---|---|---|---|---|---|",
     ]
@@ -399,6 +467,11 @@ def summarize(rows, env):
                 f"- receiver kernel: {ind:.0f} UDP datagrams in (GRO may merge several), {rb:.0f} dropped for a full socket buffer "
                 f"({100 * rb / max(1, ind + rb):.2f} %); sender SndbufErrors {sb:.0f}. "
                 "Drops here are loss made on the host, not in the network.")
+        qd, txd, rxd = m("send_dev_QdiscDrops"), m("send_dev_TxDropped"), m("recv_dev_RxDropped")
+        if qd is not None:
+            lines.append(
+                f"- sender qdisc dropped {qd:.0f} packets, sender NIC tx_dropped {txd:.0f}, receiver NIC rx_dropped "
+                f"{rxd:.0f} (loss before the wire, compare with lost packets above).")
         lines.append("")
     tcp = [r for r in rows if r["tool"] in ("tcp-file", "tls-file") and r.get("send_tcp_OutSegs")]
     if tcp:
@@ -444,6 +517,14 @@ def main():
     p.add_argument("--seconds", type=int, default=10, help="length of each TCP test")
     p.add_argument("--udp-mbit", type=int, default=300, help="rate of the 5 s UDP loss probe")
     p.add_argument("--timeout", type=int, default=900, help="seconds per transfer")
+    p.add_argument("--udp-ladder", default="",
+                   help="UDP rates in Mbit/s for a 10 s loss ladder, e.g. 300,500,700,900 (default: none)")
+    p.add_argument("--sender-qdisc", default="",
+                   help="tc qdisc on the sender's default-route device for all transfers, e.g. fq (ignored with --netem)")
+    p.add_argument("--skip-failing", action="store_true",
+                   help="after a tool fails in run 1, skip it in later runs (saves the transfer timeouts)")
+    p.add_argument("--probe-only", action="store_true",
+                   help="measure the path (ping, UDP probes) and TCP in memory, but no file transfers")
     p.add_argument("--out", default=None)
     p.add_argument("--provider", default="own hosts")
     p.add_argument("--sender-location", default="sender")
@@ -455,6 +536,7 @@ def main():
                         "e.g. 'loss 1%%' (random loss on top of the real path)")
     args = p.parse_args()
     args.sizes = [int(s) for s in args.sizes.split(",")]
+    args.udp_ladder = [int(r) for r in args.udp_ladder.replace(" ", "").split(",") if r]
     SCT_VARIANTS.update(parse_variants(args.sct_variants))
     FILE_TOOLS[1:1] = list(SCT_VARIANTS)
     TOOLS[1:1] = list(SCT_VARIANTS)
@@ -489,6 +571,11 @@ def main():
                 "path": path_facts(args, sender, receiver),
             }
             log(f"path: {env['path']}")
+            if args.sender_qdisc and not args.netem:
+                # Queue discipline on the sender for every tool alike (e.g. "fq", "pfifo limit 10000").
+                sender.run(f"{NETEM_DEV}; sudo tc qdisc replace dev \"$dev\" root {args.sender_qdisc}")
+                env["sender_qdisc"] = args.sender_qdisc
+                log(f"sender qdisc: {args.sender_qdisc}")
             if args.netem:
                 # Random impairment on top of the real path, for every tool alike. limit: netem's
                 # default queue of 1000 packets would itself drop at high rates.
@@ -497,7 +584,7 @@ def main():
                 log(f"netem on sender: {args.netem}")
             measure(args, sender, receiver, rows)
         finally:
-            if args.netem:
+            if args.netem or args.sender_qdisc:
                 sender.run(f"{NETEM_DEV}; sudo tc qdisc del dev \"$dev\" root", check=False)
             cleanup(sender, receiver)
 
