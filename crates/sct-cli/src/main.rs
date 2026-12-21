@@ -31,6 +31,10 @@ enum Command {
         parallel: usize,
         #[arg(long)]
         bandwidth: Option<u64>,
+        /// QUIC connections ("lanes") to spread the chunks over, each its own UDP flow.
+        /// Default: $SCT_LANES, else 1.
+        #[arg(long)]
+        lanes: Option<usize>,
         /// Research: add Reed-Solomon parity and duplicates (25 % or more extra traffic)
         #[arg(long, default_value_t = false)]
         redundancy: bool,
@@ -99,6 +103,7 @@ async fn main() -> Result<()> {
             compression,
             parallel,
             bandwidth,
+            lanes,
             redundancy,
             resume,
             verify,
@@ -124,7 +129,20 @@ async fn main() -> Result<()> {
                 ..Default::default()
             })?;
             let conn = ep.connect(parsed.addr, &parsed.server_name).await?;
-            let stats_conn = conn.clone();
+            let lanes = lanes
+                .or_else(|| std::env::var("SCT_LANES").ok().and_then(|v| v.parse().ok()))
+                .unwrap_or(1)
+                .clamp(1, 64);
+            // Each extra lane gets its own socket, so the network sees a separate UDP flow.
+            let mut lane_eps = Vec::new();
+            for _ in 1..lanes {
+                lane_eps.push(SctEndpoint::client(TransportConfig {
+                    bind_addr: "0.0.0.0:0".parse()?,
+                    target_bandwidth_mbps: bandwidth,
+                    ..Default::default()
+                })?);
+            }
+            let main_conn = conn.clone();
             let selected = select_compression(&file_or_dir, compression)?;
             let sender = FileSender::new(
                 conn,
@@ -148,32 +166,51 @@ async fn main() -> Result<()> {
                     })),
                     ..Default::default()
                 },
-            );
+            )
+            .with_lanes(lane_eps, parsed.addr, &parsed.server_name);
             let _ = resume; // sender always honors ManifestAck; pair with `sct recv --resume`
             sender.send(&file_or_dir).await?;
             if as_json {
                 // Final line: connection counters, for diagnosing throughput (see infra/bench).
-                let st = stats_conn.stats();
+                // Counters are summed over the lanes; RTT is the first lane's, cwnd the sum.
+                let all: Vec<_> = std::iter::once(main_conn.clone())
+                    .chain(sender.lane_connections())
+                    .map(|c| c.stats())
+                    .collect();
+                let st = &all[0];
+                macro_rules! sum {
+                    ($($f:tt)+) => {
+                        all.iter().map(|s| s.$($f)+).sum::<u64>()
+                    };
+                }
                 println!(
                     "{}",
                     json!({
                         "final": true,
                         "rtt_ms": st.path.rtt.as_secs_f64() * 1000.0,
-                        "cwnd_bytes": st.path.cwnd,
-                        "congestion_events": st.path.congestion_events,
-                        "sent_packets": st.path.sent_packets,
-                        "lost_packets": st.path.lost_packets,
-                        "lost_bytes": st.path.lost_bytes,
+                        "cwnd_bytes": sum!(path.cwnd),
+                        "congestion_events": sum!(path.congestion_events),
+                        "sent_packets": sum!(path.sent_packets),
+                        "lost_packets": sum!(path.lost_packets),
+                        "lost_bytes": sum!(path.lost_bytes),
                         "mtu": st.path.current_mtu,
-                        "udp_tx_datagrams": st.udp_tx.datagrams,
-                        "udp_tx_bytes": st.udp_tx.bytes,
-                        "udp_tx_ios": st.udp_tx.ios,
-                        "udp_rx_datagrams": st.udp_rx.datagrams,
-                        "udp_rx_ios": st.udp_rx.ios,
-                        "parallel": parallel
+                        "udp_tx_datagrams": sum!(udp_tx.datagrams),
+                        "udp_tx_bytes": sum!(udp_tx.bytes),
+                        "udp_tx_ios": sum!(udp_tx.ios),
+                        "udp_rx_datagrams": sum!(udp_rx.datagrams),
+                        "udp_rx_ios": sum!(udp_rx.ios),
+                        "parallel": parallel,
+                        "lanes": lanes,
+                        "per_lane": all.iter().map(|s| json!({
+                            "sent_packets": s.path.sent_packets,
+                            "lost_packets": s.path.lost_packets,
+                            "cwnd_bytes": s.path.cwnd,
+                            "rtt_ms": s.path.rtt.as_secs_f64() * 1000.0
+                        })).collect::<Vec<_>>()
                     })
                 );
             }
+            drop(sender);
             if !quiet && !as_json {
                 bar.finish_with_message("transfer completed");
             }
