@@ -1,0 +1,31 @@
+{
+  "date_utc": "2026-12-21 19:43 UTC",
+  "commit": "458e631bd71e8e45b511e08ab00c59d095b75918",
+  "provider": "Vultr vhp-4c-8gb-amd",
+  "sender": {
+    "kernel": "6.8.0-155-generic",
+    "cpus": "4",
+    "ram_mb": "7935",
+    "cpu_model": "AMD EPYC-Rome Processor"
+  },
+  "receiver": {
+    "kernel": "6.8.0-155-generic",
+    "cpus": "4",
+    "ram_mb": "7935",
+    "cpu_model": "AMD EPYC-Milan Processor"
+  },
+  "sender_location": "Frankfurt, DE",
+  "receiver_location": "New Jersey, US",
+  "sizes_mb": [
+    4000
+  ],
+  "repeats": 3,
+  "path": {
+    "ping_avg_ms": null,
+    "udp_offered_mbit_s": 300,
+    "udp_loss_percent": 2.83,
+    "sender_offloads": "tcp-segmentation-offload: on;generic-receive-offload: on;tx-udp-segmentation: off;rx-gro-list: off;rx-udp-gro-forwarding: off;"
+  },
+  "receiver_disk_write": "2097152000 bytes (2.1 GB, 2.0 GiB) copied, 29.6493 s, 70.7 MB/s",
+  "receiver_rx_queues": "4"
+}
