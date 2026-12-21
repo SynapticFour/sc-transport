@@ -13,6 +13,7 @@
 #   UDP_LADDER (UDP rates in Mbit/s for a loss ladder, e.g. 300,500,700,900),
 #   PROBE_ONLY (1 = path probes and TCP in memory only, no file transfers),
 #   SENDER_QDISC (tc qdisc on the sender for all transfers, e.g. fq),
+#   PLANS (Vultr plans in order of preference, e.g. vhf-4c-16gb; default in vultr.py),
 #   SKIP_FAILING (1 by default: a tool that fails in run 1 is skipped later; 0 to keep trying),
 #      MAX_USD (1), SCT_BINARY (Linux binary; without it the sender builds SCT_REF), SCT_REF (main),
 #      OUT (wan-results/<time>)
@@ -27,6 +28,8 @@ case "$MODE" in
   *) echo "MODE must be wan or campaign" >&2; exit 2 ;;
 esac
 common=(--from "$FROM" --to "$TO" --ttl "${TTL_HOURS:-3}" --max-usd "${MAX_USD:-1}")
+# PLANS: Vultr plans in order of preference for all servers (default in vultr.py), e.g. vhf-4c-16gb.
+[ -n "${PLANS:-}" ] && common+=(--plans "$PLANS")
 python3 infra/vultr/vultr.py plan "${common[@]}"
 [ "${1:-}" = "--dry-run" ] && exit 0
 

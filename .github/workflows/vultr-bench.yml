@@ -39,6 +39,9 @@ on:
       sender_qdisc:
         description: "tc qdisc on the sender for all transfers, e.g. fq or 'pfifo limit 10000' (empty = default)"
         default: ""
+      plans:
+        description: "Vultr plans in order of preference for all servers, comma separated (empty = default, vc2-2c-4gb first)"
+        default: ""
       probe_only:
         description: "Only path probes and TCP in memory, no file transfers"
         type: boolean
@@ -87,6 +90,7 @@ jobs:
       IN_UDP_LADDER: ${{ inputs.udp_ladder }}
       IN_PROBE_ONLY: ${{ inputs.probe_only && '1' || '' }}
       IN_SENDER_QDISC: ${{ inputs.sender_qdisc }}
+      IN_PLANS: ${{ inputs.plans }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -106,7 +110,7 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             MODE="$IN_MODE" FROM="$IN_FROM" TO="$IN_TO" SIZES="$IN_SIZES" REPEATS="$IN_REPEATS" MAX_USD="$IN_MAX_USD"
             SCT_VARIANTS="$IN_SCT_VARIANTS" NETEM="$IN_NETEM" UDP_LADDER="$IN_UDP_LADDER" PROBE_ONLY="$IN_PROBE_ONLY"
-            SENDER_QDISC="$IN_SENDER_QDISC"
+            SENDER_QDISC="$IN_SENDER_QDISC" PLANS="$IN_PLANS"
           fi
           [ "$MODE" = campaign ] && TTL_HOURS=5
           # Runs with extra sct variants took over 3 h; the janitor must not delete the servers mid-run.
