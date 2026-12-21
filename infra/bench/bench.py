@@ -253,6 +253,42 @@ def cpu_snapshot(host):
     return sum(v) - idle, sum(v), int(cpus), counters
 
 
+# Per-thread CPU of the long-running `sct recv` on the receiver: one line "uptime_s", then
+# "tid comm jiffies" per thread (utime + stime; comm may hold spaces, so it is cut at ") ").
+RECV_THREADS = (
+    "p=$(pgrep -of '[s]ct-bench/sct recv' || true); awk '{print $1}' /proc/uptime; "
+    "[ -n \"$p\" ] || exit 0; for t in /proc/$p/task/*; do "
+    "[ -r \"$t/stat\" ] || continue; s=$(cat \"$t/stat\" 2>/dev/null) || continue; "
+    "c=$(cat \"$t/comm\" 2>/dev/null | tr ' ' _); r=${s##*) }; set -- $r; "
+    "echo \"${t##*/} $c $((${12} + ${13}))\"; done"
+)
+
+
+def thread_snapshot(host):
+    """(uptime seconds, {(tid, comm): jiffies}) for the receiver's sct threads."""
+    lines = host.run(RECV_THREADS, check=False).splitlines()
+    if not lines:
+        return None
+    threads = {}
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) == 3:
+            threads[(parts[0], parts[1])] = int(parts[2])
+    return float(lines[0]), threads
+
+
+def busiest_thread(before, after, clk_tck=100):
+    """(share of one core used by the busiest receiver thread, its name, threads > 5 %)."""
+    if not before or not after or after[0] <= before[0]:
+        return None, "", 0
+    wall = (after[0] - before[0]) * clk_tck
+    use = {k: (v - before[1].get(k, 0)) / wall for k, v in after[1].items()}
+    if not use:
+        return None, "", 0
+    (tid, comm), top = max(use.items(), key=lambda kv: kv[1])
+    return round(top, 2), comm, sum(1 for v in use.values() if v > 0.05)
+
+
 def snmp_delta(before, after):
     return {f"{proto.lower()}_{key}": after[3].get((proto, key), 0) - before[3].get((proto, key), 0)
             for proto, key in SNMP}
@@ -299,9 +335,14 @@ def transfer(tool, sender, receiver, name, size_mb, digest, timeout, extra):
             "rsync --whole-file --inplace -e 'ssh -i ./key -o StrictHostKeyChecking=accept-new "
             f"-o UserKnownHostsFile=./known -o BatchMode=yes' {name} {receiver.target}:{DIR}/in/{name}"
         )
+    threads_before = thread_snapshot(receiver)
     before = cpu_snapshot(sender), cpu_snapshot(receiver)
     seconds = timed(sender, cmd, timeout)
     after = cpu_snapshot(sender), cpu_snapshot(receiver)
+    if tool.startswith("sct"):
+        top, comm, busy = busiest_thread(threads_before, thread_snapshot(receiver))
+        if top is not None:
+            extra["recv_top_thread_core"], extra["recv_top_thread"], extra["recv_busy_threads"] = top, comm, busy
     extra["cpu_sender_cores"] = cores_used(before[0], after[0])
     extra["cpu_receiver_cores"] = cores_used(before[1], after[1])
     for side, i in (("send", 0), ("recv", 1)):
@@ -339,6 +380,8 @@ def measure(args, sender, receiver, rows):
         cpu = ""
         if extra.get("cpu_sender_cores") is not None:
             cpu = f"  cpu {extra['cpu_sender_cores']}/{extra.get('cpu_receiver_cores')} cores"
+        if extra.get("recv_top_thread_core") is not None:
+            cpu += f"  recv top thread {extra['recv_top_thread_core']} ({extra['recv_top_thread']})"
         log(f"run {run} {tool:12} {size:>5} MB  {mbps or 'FAILED ' + error}{cpu}")
 
     # Interleaved, so a change of the path during the test hits every tool alike.
@@ -360,6 +403,20 @@ def measure(args, sender, receiver, rows):
                 sender, receiver, f"-t {args.seconds} {extra}")["sum_received"]["bits_per_second"] / 1e6)
 
 
+def parse_ladder_step(spec):
+    """'400' -> 400 Mbit/s, 1400-byte datagrams, paced; '400/b32/l600' -> bursts of 32, 600 bytes."""
+    parts = spec.split("/")
+    step = {"rate": int(parts[0]), "size": 1400, "burst": 0}
+    for part in parts[1:]:
+        if part[:1] == "b" and part[1:].isdigit():
+            step["burst"] = int(part[1:])
+        elif part[:1] == "l" and part[1:].isdigit():
+            step["size"] = int(part[1:])
+        else:
+            sys.exit(f"--udp-ladder step {spec!r}: expected RATE[/bBURST][/lBYTES]")
+    return step
+
+
 def path_facts(args, sender, receiver):
     ping = sender.run(f"ping -q -c 20 -i 0.2 {receiver.addr} | tail -1", check=False)
     facts = {"ping_avg_ms": ping.split("=")[1].split("/")[1] if "=" in ping else None}
@@ -372,23 +429,38 @@ def path_facts(args, sender, receiver):
     # UDP ceiling: offer rising rates for 10 s each and see where loss starts. One flow, then
     # four flows at the top rate, to tell a per-flow limit from a per-host one. 1400-byte
     # datagrams, about what QUIC sends.
+    # A step may also set a burst ("400/b32": 32 datagrams back to back, then a pause, as GSO
+    # batches leave a sender) or a datagram size ("400/l600": a packet-rate limit shows as the
+    # same packets per second at any size).
     ladder = []
-    steps = [(r, 1) for r in args.udp_ladder] + ([(args.udp_ladder[-1], 4)] if args.udp_ladder else [])
-    for rate, flows in steps:
-        step = {"offered_mbit_s": rate, "flows": flows}
+    steps = [(st, 1) for st in args.udp_ladder]
+    if args.udp_ladder:
+        steps.append(({**args.udp_ladder[-1], "burst": 0}, 4))
+    for st, flows in steps:
+        rate, size, burst = st["rate"], st["size"], st["burst"]
+        step = {"offered_mbit_s": rate, "flows": flows, "datagram_bytes": size, "burst": burst or 1}
         try:
-            end = iperf(sender, receiver, f"-u -l 1400 -b {rate // flows}M -P {flows} -t 10")
+            shape = f"{rate // flows}M" + (f"/{burst}" if burst else "")
+            end = iperf(sender, receiver, f"-u -l {size} -b {shape} -P {flows} -t 10")
             total = end["sum"]
             step["sent_mbit_s"] = round(total["bits_per_second"] / 1e6, 1)
             step["loss_percent"] = round(total["lost_percent"], 2)
             step["received_mbit_s"] = round(step["sent_mbit_s"] * (1 - step["loss_percent"] / 100), 1)
             step["jitter_ms"] = round(total.get("jitter_ms", 0), 3)
+            step["kpps_sent"] = round(step["sent_mbit_s"] * 1e6 / 8 / size / 1000, 1)
         except (RuntimeError, KeyError) as err:
             step["error"] = str(err).replace(receiver.addr, "HOST")
-        log(f"udp ladder {rate} Mbit/s x{flows}: {step}")
+        log(f"udp ladder {rate} Mbit/s x{flows} {size} B burst {burst or 1}: {step}")
         ladder.append(step)
     if ladder:
         facts["udp_ladder"] = ladder
+    # Which UDP offloads the virtual NIC offers (tx-udp-segmentation: GSO done by the host).
+    offloads = sender.run(
+        f"{NETEM_DEV}; command -v ethtool >/dev/null && ethtool -k \"$dev\" | "
+        "grep -E '^(tx-udp-segmentation|rx-gro-list|rx-udp-gro-forwarding|generic-receive-offload|tcp-segmentation-offload):' "
+        "| tr -s ' ' | tr '\\n' ';' || true", check=False).strip()
+    if offloads:
+        facts["sender_offloads"] = offloads
     return facts
 
 
@@ -406,6 +478,9 @@ def summarize(rows, env):
         f"ping {env['path'].get('ping_avg_ms') or '?'} ms, "
         f"UDP loss at {env['path'].get('udp_offered_mbit_s', '?')} Mbit/s: "
         f"{env['path'].get('udp_loss_percent', '?')} %", "",
+        *([f"CPUs: sender {env['sender'].get('cpus')} x {env['sender'].get('cpu_model') or '?'}, "
+           f"receiver {env['receiver'].get('cpus')} x {env['receiver'].get('cpu_model') or '?'}", ""]
+          if isinstance(env.get("sender"), dict) and isinstance(env.get("receiver"), dict) else []),
         *([f"**netem on the sender for all transfers: `{env['netem_on_sender']}`** (on top of the real path).", ""]
           if env.get("netem_on_sender") else []),
         *([f"**sender qdisc for all transfers: `{env['sender_qdisc']}`**", ""] if env.get("sender_qdisc") else []),
@@ -416,23 +491,28 @@ def summarize(rows, env):
     ladder = env["path"].get("udp_ladder") or []
     if ladder:
         lines += [
-            "UDP ladder: iperf3, 10 s per step, 1400-byte datagrams. Loss that starts at one rate and "
-            "grows with it, while TCP gets more, points at a UDP limit on the path.", "",
-            "| Offered Mbit/s | Flows | Sent Mbit/s | Received Mbit/s | Loss | Jitter ms |",
-            "|---|---|---|---|---|---|",
+            "UDP ladder: iperf3, 10 s per step. Loss that starts at one rate and grows with it, while TCP "
+            "gets more, points at a UDP limit on the path. Loss that grows with the burst points at a "
+            "shallow buffer or policer; the same packets per second at every datagram size, at a packet-rate limit.", "",
+            "| Offered Mbit/s | Flows | Datagram B | Burst | Sent Mbit/s | kpps | Received Mbit/s | Loss | Jitter ms |",
+            "|---|---|---|---|---|---|---|---|---|",
         ]
         for st in ladder:
+            head = (f"| {st['offered_mbit_s']} | {st['flows']} | {st.get('datagram_bytes', 1400)} | "
+                    f"{st.get('burst', 1)} |")
             if "error" in st:
-                lines.append(f"| {st['offered_mbit_s']} | {st['flows']} | failed: {st['error'][:80]} | | | |")
+                lines.append(f"{head} failed: {st['error'][:80]} | | | | |")
             else:
-                lines.append(f"| {st['offered_mbit_s']} | {st['flows']} | {st['sent_mbit_s']} | "
+                lines.append(f"{head} {st['sent_mbit_s']} | {st.get('kpps_sent', '')} | "
                              f"{st['received_mbit_s']} | {st['loss_percent']} % | {st['jitter_ms']} |")
+        if env["path"].get("sender_offloads"):
+            lines += ["", f"Sender NIC offloads: `{env['path']['sender_offloads']}`"]
         lines.append("")
     if not rows:
         return "\n".join(lines) + "\n"
     lines += [
-        "| Tool | Kind | Size | Mbit/s | min-max | runs ok | CPU send/recv (cores) |",
-        "|---|---|---|---|---|---|---|",
+        "| Tool | Kind | Size | Mbit/s | min-max | runs ok | CPU send/recv (cores) | recv busiest thread |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for (tool, size), v in sorted(cells.items(), key=lambda kv: (kv[0][1] == 0, kv[0][1], TOOLS.index(kv[0][0]))):
         ok = [r["mbit_s"] for r in v if r["mbit_s"] != ""]
@@ -440,8 +520,10 @@ def summarize(rows, env):
         cs = [r.get("cpu_sender_cores") for r in v if r.get("cpu_sender_cores") is not None]
         cr = [r.get("cpu_receiver_cores") for r in v if r.get("cpu_receiver_cores") is not None]
         cpu = f"{statistics.median(cs):.2f} / {statistics.median(cr):.2f}" if cs and cr else "-"
+        tt = [r["recv_top_thread_core"] for r in v if r.get("recv_top_thread_core") not in (None, "")]
+        top = f"{statistics.median(tt):.2f} core" if tt else "-"
         lines.append(f"| {tool} | {kind(tool)} | {f'{size} MB' if size else 'stream'} | {shown} | "
-                     f"{len(ok)}/{len(v)} | {cpu} |")
+                     f"{len(ok)}/{len(v)} | {cpu} | {top} |")
     lines.append("")
     for sct_tool in [t for t in TOOLS if t.startswith("sct")]:
         stats = [r for r in rows if r["tool"] == sct_tool and r.get("sct_sent_packets")]
@@ -518,7 +600,7 @@ def main():
     p.add_argument("--udp-mbit", type=int, default=300, help="rate of the 5 s UDP loss probe")
     p.add_argument("--timeout", type=int, default=900, help="seconds per transfer")
     p.add_argument("--udp-ladder", default="",
-                   help="UDP rates in Mbit/s for a 10 s loss ladder, e.g. 300,500,700,900 (default: none)")
+                   help="UDP steps for a 10 s loss ladder, RATE[/bBURST][/lBYTES], e.g. 300,500,400/b32,400/l600 (default: none)")
     p.add_argument("--sender-qdisc", default="",
                    help="tc qdisc on the sender's default-route device for all transfers, e.g. fq (ignored with --netem)")
     p.add_argument("--skip-failing", action="store_true",
@@ -536,7 +618,7 @@ def main():
                         "e.g. 'loss 1%%' (random loss on top of the real path)")
     args = p.parse_args()
     args.sizes = [int(s) for s in args.sizes.split(",")]
-    args.udp_ladder = [int(r) for r in args.udp_ladder.replace(" ", "").split(",") if r]
+    args.udp_ladder = [parse_ladder_step(st) for st in args.udp_ladder.replace(" ", "").split(",") if st]
     SCT_VARIANTS.update(parse_variants(args.sct_variants))
     FILE_TOOLS[1:1] = list(SCT_VARIANTS)
     TOOLS[1:1] = list(SCT_VARIANTS)
@@ -563,6 +645,9 @@ def main():
             start_receiver(receiver)
             facts = "uname -r; nproc; awk '/MemTotal/{print int($2/1024)}' /proc/meminfo"
             hosts = [dict(zip(("kernel", "cpus", "ram_mb"), h.run(facts).split())) for h in (sender, receiver)]
+            model = "awk -F: '/^model name/ {sub(/^ +/, \"\", $2); print $2; exit}' /proc/cpuinfo"
+            for h, facts_h in zip((sender, receiver), hosts):
+                facts_h["cpu_model"] = h.run(model, check=False).strip()
             env = {
                 "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
                 "commit": commit, "provider": args.provider, "sender": hosts[0], "receiver": hosts[1],
