@@ -226,10 +226,13 @@ SNMP = (("Udp", "InDatagrams"), ("Udp", "RcvbufErrors"), ("Udp", "SndbufErrors")
 # Drops before the wire: packets the sender's qdisc dropped (`tc -s qdisc`, all qdiscs of the
 # default-route device) and the NIC's tx/rx drop counters. A burst larger than the queue is lost
 # here, not in the network.
+# Optional: hosts without iproute2 (the CI selftest container) report no device counters.
 DEV_COUNTERS = (
+    "if command -v ip >/dev/null && command -v tc >/dev/null; then "
     f"{NETEM_DEV}; "
     "q=$(tc -s qdisc show dev \"$dev\" | awk '/dropped/ {for (i = 1; i < NF; i++) if ($i == \"dropped\") {v = $(i + 1); sub(\",\", \"\", v); s += v}} END {print s + 0}'); "
-    "echo \"Dev: $q $(cat /sys/class/net/$dev/statistics/tx_dropped) $(cat /sys/class/net/$dev/statistics/rx_dropped)\""
+    "echo \"Dev: $q $(cat /sys/class/net/$dev/statistics/tx_dropped) $(cat /sys/class/net/$dev/statistics/rx_dropped)\"; "
+    "else echo NoDev; fi"
 )
 
 
