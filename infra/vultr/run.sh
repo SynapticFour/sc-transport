@@ -103,6 +103,8 @@ else
   source_args=(--build "${SCT_REF:-main}")
 fi
 failed=0
+skip_args=()
+[ "${SKIP_FAILING:-1}" = 1 ] && skip_args=(--skip-failing)
 n="$(field 'len(s)')"
 for i in $(seq 1 $((n - 1))); do
   region="$(field "s[$i]['region']")"
@@ -111,7 +113,7 @@ for i in $(seq 1 $((n - 1))); do
     --sizes "$SIZES" --repeats "$REPEATS" --out "$out/$FROM-$region" \
     --sct-variants "${SCT_VARIANTS:-}" --netem "${NETEM:-}" --udp-ladder "${UDP_LADDER:-}" \
     ${PROBE_ONLY:+--probe-only} --sender-qdisc "${SENDER_QDISC:-}" \
-    $([ "${SKIP_FAILING:-1}" = 1 ] && echo --skip-failing) \
+    "${skip_args[@]}" \
     --provider "Vultr $(field "s[0]['plan']")" \
     --sender-location "$(field "s[0]['city']")" --receiver-location "$(field "s[$i]['city']")" || failed=1
 done
