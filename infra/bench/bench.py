@@ -360,6 +360,20 @@ def measure(args, sender, receiver, rows):
                 sender, receiver, f"-t {args.seconds} {extra}")["sum_received"]["bits_per_second"] / 1e6)
 
 
+def parse_ladder_step(spec):
+    """'400' -> 400 Mbit/s, 1400-byte datagrams, paced; '400/b32/l600' -> bursts of 32, 600 bytes."""
+    parts = spec.split("/")
+    step = {"rate": int(parts[0]), "size": 1400, "burst": 0}
+    for part in parts[1:]:
+        if part[:1] == "b" and part[1:].isdigit():
+            step["burst"] = int(part[1:])
+        elif part[:1] == "l" and part[1:].isdigit():
+            step["size"] = int(part[1:])
+        else:
+            sys.exit(f"--udp-ladder step {spec!r}: expected RATE[/bBURST][/lBYTES]")
+    return step
+
+
 def path_facts(args, sender, receiver):
     ping = sender.run(f"ping -q -c 20 -i 0.2 {receiver.addr} | tail -1", check=False)
     facts = {"ping_avg_ms": ping.split("=")[1].split("/")[1] if "=" in ping else None}
@@ -372,23 +386,38 @@ def path_facts(args, sender, receiver):
     # UDP ceiling: offer rising rates for 10 s each and see where loss starts. One flow, then
     # four flows at the top rate, to tell a per-flow limit from a per-host one. 1400-byte
     # datagrams, about what QUIC sends.
+    # A step may also set a burst ("400/b32": 32 datagrams back to back, then a pause, as GSO
+    # batches leave a sender) or a datagram size ("400/l600": a packet-rate limit shows as the
+    # same packets per second at any size).
     ladder = []
-    steps = [(r, 1) for r in args.udp_ladder] + ([(args.udp_ladder[-1], 4)] if args.udp_ladder else [])
-    for rate, flows in steps:
-        step = {"offered_mbit_s": rate, "flows": flows}
+    steps = [(st, 1) for st in args.udp_ladder]
+    if args.udp_ladder:
+        steps.append(({**args.udp_ladder[-1], "burst": 0}, 4))
+    for st, flows in steps:
+        rate, size, burst = st["rate"], st["size"], st["burst"]
+        step = {"offered_mbit_s": rate, "flows": flows, "datagram_bytes": size, "burst": burst or 1}
         try:
-            end = iperf(sender, receiver, f"-u -l 1400 -b {rate // flows}M -P {flows} -t 10")
+            shape = f"{rate // flows}M" + (f"/{burst}" if burst else "")
+            end = iperf(sender, receiver, f"-u -l {size} -b {shape} -P {flows} -t 10")
             total = end["sum"]
             step["sent_mbit_s"] = round(total["bits_per_second"] / 1e6, 1)
             step["loss_percent"] = round(total["lost_percent"], 2)
             step["received_mbit_s"] = round(step["sent_mbit_s"] * (1 - step["loss_percent"] / 100), 1)
             step["jitter_ms"] = round(total.get("jitter_ms", 0), 3)
+            step["kpps_sent"] = round(step["sent_mbit_s"] * 1e6 / 8 / size / 1000, 1)
         except (RuntimeError, KeyError) as err:
             step["error"] = str(err).replace(receiver.addr, "HOST")
-        log(f"udp ladder {rate} Mbit/s x{flows}: {step}")
+        log(f"udp ladder {rate} Mbit/s x{flows} {size} B burst {burst or 1}: {step}")
         ladder.append(step)
     if ladder:
         facts["udp_ladder"] = ladder
+    # Which UDP offloads the virtual NIC offers (tx-udp-segmentation: GSO done by the host).
+    offloads = sender.run(
+        f"{NETEM_DEV}; command -v ethtool >/dev/null && ethtool -k \"$dev\" | "
+        "grep -E '^(tx-udp-segmentation|rx-gro-list|rx-udp-gro-forwarding|generic-receive-offload|tcp-segmentation-offload):' "
+        "| tr -s ' ' | tr '\\n' ';' || true", check=False).strip()
+    if offloads:
+        facts["sender_offloads"] = offloads
     return facts
 
 
@@ -416,17 +445,22 @@ def summarize(rows, env):
     ladder = env["path"].get("udp_ladder") or []
     if ladder:
         lines += [
-            "UDP ladder: iperf3, 10 s per step, 1400-byte datagrams. Loss that starts at one rate and "
-            "grows with it, while TCP gets more, points at a UDP limit on the path.", "",
-            "| Offered Mbit/s | Flows | Sent Mbit/s | Received Mbit/s | Loss | Jitter ms |",
-            "|---|---|---|---|---|---|",
+            "UDP ladder: iperf3, 10 s per step. Loss that starts at one rate and grows with it, while TCP "
+            "gets more, points at a UDP limit on the path. Loss that grows with the burst points at a "
+            "shallow buffer or policer; the same packets per second at every datagram size, at a packet-rate limit.", "",
+            "| Offered Mbit/s | Flows | Datagram B | Burst | Sent Mbit/s | kpps | Received Mbit/s | Loss | Jitter ms |",
+            "|---|---|---|---|---|---|---|---|---|",
         ]
         for st in ladder:
+            head = (f"| {st['offered_mbit_s']} | {st['flows']} | {st.get('datagram_bytes', 1400)} | "
+                    f"{st.get('burst', 1)} |")
             if "error" in st:
-                lines.append(f"| {st['offered_mbit_s']} | {st['flows']} | failed: {st['error'][:80]} | | | |")
+                lines.append(f"{head} failed: {st['error'][:80]} | | | | |")
             else:
-                lines.append(f"| {st['offered_mbit_s']} | {st['flows']} | {st['sent_mbit_s']} | "
+                lines.append(f"{head} {st['sent_mbit_s']} | {st.get('kpps_sent', '')} | "
                              f"{st['received_mbit_s']} | {st['loss_percent']} % | {st['jitter_ms']} |")
+        if env["path"].get("sender_offloads"):
+            lines += ["", f"Sender NIC offloads: `{env['path']['sender_offloads']}`"]
         lines.append("")
     if not rows:
         return "\n".join(lines) + "\n"
@@ -518,7 +552,7 @@ def main():
     p.add_argument("--udp-mbit", type=int, default=300, help="rate of the 5 s UDP loss probe")
     p.add_argument("--timeout", type=int, default=900, help="seconds per transfer")
     p.add_argument("--udp-ladder", default="",
-                   help="UDP rates in Mbit/s for a 10 s loss ladder, e.g. 300,500,700,900 (default: none)")
+                   help="UDP steps for a 10 s loss ladder, RATE[/bBURST][/lBYTES], e.g. 300,500,400/b32,400/l600 (default: none)")
     p.add_argument("--sender-qdisc", default="",
                    help="tc qdisc on the sender's default-route device for all transfers, e.g. fq (ignored with --netem)")
     p.add_argument("--skip-failing", action="store_true",
@@ -536,7 +570,7 @@ def main():
                         "e.g. 'loss 1%%' (random loss on top of the real path)")
     args = p.parse_args()
     args.sizes = [int(s) for s in args.sizes.split(",")]
-    args.udp_ladder = [int(r) for r in args.udp_ladder.replace(" ", "").split(",") if r]
+    args.udp_ladder = [parse_ladder_step(st) for st in args.udp_ladder.replace(" ", "").split(",") if st]
     SCT_VARIANTS.update(parse_variants(args.sct_variants))
     FILE_TOOLS[1:1] = list(SCT_VARIANTS)
     TOOLS[1:1] = list(SCT_VARIANTS)
