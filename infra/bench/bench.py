@@ -57,6 +57,15 @@ def parse_variants(spec):
         env = [f"SCT_CC={cc}"]
         name = f"sct-{cc}"
         for g in gains:
+            if g.startswith(("par=", "chunk=")):
+                # Streams in flight per lane (SCT_PARALLEL) / chunk size in MiB (SCT_CHUNK_MB).
+                key, _, val = g.partition("=")
+                n = int(val)
+                if not 1 <= n <= (1024 if key == "par" else 64):
+                    raise SystemExit(f"--sct-variants: {g!r} out of range")
+                env.append(f"{'SCT_PARALLEL' if key == 'par' else 'SCT_CHUNK_MB'}={n}")
+                name += f"-{key}{n}"
+                continue
             if g.startswith("lanes="):
                 # Spread the chunks over N QUIC connections, each its own UDP flow (SCT_LANES).
                 n = int(g.split("=", 1)[1])
@@ -526,6 +535,8 @@ def summarize(rows, env):
         *([f"**netem on the sender for all transfers: `{env['netem_on_sender']}`** (on top of the real path).", ""]
           if env.get("netem_on_sender") else []),
         *([f"**sender qdisc for all transfers: `{env['sender_qdisc']}`**", ""] if env.get("sender_qdisc") else []),
+        *([f"Receiver disk write (dd, 2 GB, fdatasync): {env['receiver_disk_write']}", ""]
+          if env.get("receiver_disk_write") else []),
         *([f"Receiver NIC rx queues: {env.get('receiver_rx_queues', '?')}"
            + (f", **RPS on {env['receiver_rps']}**" if env.get("receiver_rps") else ", RPS off"), ""]),
         "Median goodput. File rows: same random file, disk to disk, clock stops when the receiver "
@@ -692,6 +703,12 @@ def main():
                 "mkdir -p ~/.ssh; chmod 700 ~/.ssh; touch ~/.ssh/authorized_keys; chmod 600 ~/.ssh/authorized_keys; "
                 f"echo {shlex.quote(pub)} >> ~/.ssh/authorized_keys")
             start_receiver(receiver)
+            # Disk write speed of the receiver's target directory (2 GB, flushed), so a slow disk
+            # is not mistaken for a network limit.
+            disk = receiver.run(
+                f"cd ~/{DIR}/in && dd if=/dev/zero of=ddtest bs=4M count=500 conv=fdatasync 2>&1 | tail -1; rm -f ddtest",
+                check=False, timeout=600).strip()
+            log(f"receiver disk write: {disk}")
             facts = "uname -r; nproc; awk '/MemTotal/{print int($2/1024)}' /proc/meminfo"
             hosts = [dict(zip(("kernel", "cpus", "ram_mb"), h.run(facts).split())) for h in (sender, receiver)]
             model = "awk -F: '/^model name/ {sub(/^ +/, \"\", $2); print $2; exit}' /proc/cpuinfo"
@@ -703,6 +720,7 @@ def main():
                 "sender_location": args.sender_location, "receiver_location": args.receiver_location,
                 "sizes_mb": args.sizes, "repeats": args.repeats,
                 "path": path_facts(args, sender, receiver),
+                "receiver_disk_write": disk,
             }
             log(f"path: {env['path']}")
             # Receive queues of the receiver's NIC, and optionally Receive Packet Steering: the

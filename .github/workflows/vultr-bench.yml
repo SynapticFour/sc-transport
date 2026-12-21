@@ -42,6 +42,10 @@ on:
       plans:
         description: "Vultr plans in order of preference for all servers, comma separated (empty = default, vc2-2c-4gb first)"
         default: ""
+      metal:
+        description: "Bare metal servers (no hypervisor); plans must be bare metal plans, e.g. vbm-4c-32gb"
+        type: boolean
+        default: false
       receiver_rps:
         description: "Receive Packet Steering over all CPUs on the receiver"
         type: boolean
@@ -96,6 +100,7 @@ jobs:
       IN_SENDER_QDISC: ${{ inputs.sender_qdisc }}
       IN_PLANS: ${{ inputs.plans }}
       IN_RECEIVER_RPS: ${{ inputs.receiver_rps && '1' || '' }}
+      IN_METAL: ${{ inputs.metal && '1' || '' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -115,7 +120,7 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             MODE="$IN_MODE" FROM="$IN_FROM" TO="$IN_TO" SIZES="$IN_SIZES" REPEATS="$IN_REPEATS" MAX_USD="$IN_MAX_USD"
             SCT_VARIANTS="$IN_SCT_VARIANTS" NETEM="$IN_NETEM" UDP_LADDER="$IN_UDP_LADDER" PROBE_ONLY="$IN_PROBE_ONLY"
-            SENDER_QDISC="$IN_SENDER_QDISC" PLANS="$IN_PLANS" RECEIVER_RPS="$IN_RECEIVER_RPS"
+            SENDER_QDISC="$IN_SENDER_QDISC" PLANS="$IN_PLANS" RECEIVER_RPS="$IN_RECEIVER_RPS" METAL="$IN_METAL"
           fi
           [ "$MODE" = campaign ] && TTL_HOURS=5
           # Runs with extra sct variants took over 3 h; the janitor must not delete the servers mid-run.
