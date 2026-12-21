@@ -97,7 +97,9 @@ def choose(args):
             offered = set(call("GET", f"/regions/{region}/availability").get("available_plans") or [])
         plan = next((p for p in args.plans.split(",") if p in offered and p in prices), None)
         if not plan:
-            sys.exit(f"none of the plans {args.plans} is available in {region}")
+            near = sorted((round(prices[p], 3), p) for p in offered if p in prices)
+            sys.exit(f"none of the plans {args.plans} is available in {region}; offered: "
+                     + (", ".join(f"{p} ${h}/h" for h, p in near) or "none"))
         servers.append({"role": role, "region": region, "city": cities[region], "plan": plan,
                         "usd_per_hour": prices[plan]})
     hourly = sum(s["usd_per_hour"] for s in servers)
