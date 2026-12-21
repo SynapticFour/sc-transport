@@ -13,6 +13,7 @@
 #   UDP_LADDER (UDP rates in Mbit/s for a loss ladder, e.g. 300,500,700,900),
 #   PROBE_ONLY (1 = path probes and TCP in memory only, no file transfers),
 #   SENDER_QDISC (tc qdisc on the sender for all transfers, e.g. fq),
+#   RECEIVER_RPS (1 = Receive Packet Steering over all CPUs on the receiver),
 #   PLANS (Vultr plans in order of preference, e.g. vhf-4c-16gb; default in vultr.py),
 #   SKIP_FAILING (1 by default: a tool that fails in run 1 is skipped later; 0 to keep trying),
 #      MAX_USD (1), SCT_BINARY (Linux binary; without it the sender builds SCT_REF), SCT_REF (main),
@@ -115,7 +116,7 @@ for i in $(seq 1 $((n - 1))); do
     --sender "root@$(field "s[0]['ip']")" --receiver "root@$(field "s[$i]['ip']")" \
     --sizes "$SIZES" --repeats "$REPEATS" --out "$out/$FROM-$region" \
     --sct-variants "${SCT_VARIANTS:-}" --netem "${NETEM:-}" --udp-ladder "${UDP_LADDER:-}" \
-    ${PROBE_ONLY:+--probe-only} --sender-qdisc "${SENDER_QDISC:-}" \
+    ${PROBE_ONLY:+--probe-only} ${RECEIVER_RPS:+--receiver-rps} --sender-qdisc "${SENDER_QDISC:-}" \
     "${skip_args[@]}" \
     --provider "Vultr $(field "s[0]['plan']")" \
     --sender-location "$(field "s[0]['city']")" --receiver-location "$(field "s[$i]['city']")" || failed=1
