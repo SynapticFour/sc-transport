@@ -8,6 +8,8 @@
 #   MODE=campaign TTL_HOURS=5 bash infra/vultr/run.sh   # netem campaign, one server, 1-3 h
 #
 # Env: FROM (fra), TO (jnb, comma separated), SIZES (100,1000 MB), REPEATS (3), TTL_HOURS (3),
+#   SCT_VARIANTS (extra sct congestion controllers, e.g. "bbr cubic sci/cwnd=1.0"),
+#   NETEM (tc netem spec on the sender during all transfers, e.g. "loss 1%"),
 #      MAX_USD (1), SCT_BINARY (Linux binary; without it the sender builds SCT_REF), SCT_REF (main),
 #      OUT (wan-results/<time>)
 # Needs python3 and ssh. Region codes: https://api.vultr.com/v2/regions
@@ -103,6 +105,7 @@ for i in $(seq 1 $((n - 1))); do
   python3 infra/bench/bench.py --key "$work/key" "${source_args[@]}" \
     --sender "root@$(field "s[0]['ip']")" --receiver "root@$(field "s[$i]['ip']")" \
     --sizes "$SIZES" --repeats "$REPEATS" --out "$out/$FROM-$region" \
+    --sct-variants "${SCT_VARIANTS:-}" --netem "${NETEM:-}" \
     --provider "Vultr $(field "s[0]['plan']")" \
     --sender-location "$(field "s[0]['city']")" --receiver-location "$(field "s[$i]['city']")" || failed=1
 done
