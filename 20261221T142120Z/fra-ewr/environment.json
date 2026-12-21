@@ -1,0 +1,28 @@
+{
+  "date_utc": "2026-12-21 14:23 UTC",
+  "commit": "5cb9716f209c3aa5416a01028704ccabd444f207",
+  "provider": "Vultr vhp-2c-4gb-amd",
+  "sender": {
+    "kernel": "6.8.0-155-generic",
+    "cpus": "2",
+    "ram_mb": "3909",
+    "cpu_model": "AMD EPYC-Genoa Processor"
+  },
+  "receiver": {
+    "kernel": "6.8.0-155-generic",
+    "cpus": "2",
+    "ram_mb": "3910",
+    "cpu_model": "AMD EPYC-Milan Processor"
+  },
+  "sender_location": "Frankfurt, DE",
+  "receiver_location": "New Jersey, US",
+  "sizes_mb": [
+    1000
+  ],
+  "repeats": 3,
+  "path": {
+    "ping_avg_ms": null,
+    "udp_offered_mbit_s": 300,
+    "udp_loss_percent": 0.12
+  }
+}
