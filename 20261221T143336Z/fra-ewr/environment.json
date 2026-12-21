@@ -1,0 +1,108 @@
+{
+  "date_utc": "2026-12-21 14:36 UTC",
+  "commit": "13c3cebd5dff28dd96194ab001f93c0ff164ade9",
+  "provider": "Vultr vhp-4c-8gb-amd",
+  "sender": {
+    "kernel": "6.8.0-155-generic",
+    "cpus": "4",
+    "ram_mb": "7934",
+    "cpu_model": "AMD EPYC-Genoa Processor"
+  },
+  "receiver": {
+    "kernel": "6.8.0-155-generic",
+    "cpus": "4",
+    "ram_mb": "7935",
+    "cpu_model": "AMD EPYC-Milan Processor"
+  },
+  "sender_location": "Frankfurt, DE",
+  "receiver_location": "New Jersey, US",
+  "sizes_mb": [
+    1000
+  ],
+  "repeats": 3,
+  "path": {
+    "ping_avg_ms": null,
+    "udp_offered_mbit_s": 300,
+    "udp_loss_percent": 0.33,
+    "udp_ladder": [
+      {
+        "offered_mbit_s": 400,
+        "flows": 1,
+        "datagram_bytes": 1400,
+        "burst": 1,
+        "sent_mbit_s": 400.0,
+        "loss_percent": 7.02,
+        "received_mbit_s": 371.9,
+        "jitter_ms": 0.032,
+        "kpps_sent": 35.7
+      },
+      {
+        "offered_mbit_s": 400,
+        "flows": 1,
+        "datagram_bytes": 1400,
+        "burst": 8,
+        "sent_mbit_s": 400.0,
+        "loss_percent": 7.93,
+        "received_mbit_s": 368.3,
+        "jitter_ms": 0.046,
+        "kpps_sent": 35.7
+      },
+      {
+        "offered_mbit_s": 400,
+        "flows": 1,
+        "datagram_bytes": 1400,
+        "burst": 32,
+        "sent_mbit_s": 400.0,
+        "loss_percent": 3.34,
+        "received_mbit_s": 386.6,
+        "jitter_ms": 0.039,
+        "kpps_sent": 35.7
+      },
+      {
+        "offered_mbit_s": 400,
+        "flows": 1,
+        "datagram_bytes": 1400,
+        "burst": 64,
+        "sent_mbit_s": 400.0,
+        "loss_percent": 6.25,
+        "received_mbit_s": 375.0,
+        "jitter_ms": 0.058,
+        "kpps_sent": 35.7
+      },
+      {
+        "offered_mbit_s": 400,
+        "flows": 1,
+        "datagram_bytes": 700,
+        "burst": 1,
+        "sent_mbit_s": 400.0,
+        "loss_percent": 47.39,
+        "received_mbit_s": 210.4,
+        "jitter_ms": 0.024,
+        "kpps_sent": 71.4
+      },
+      {
+        "offered_mbit_s": 600,
+        "flows": 1,
+        "datagram_bytes": 1400,
+        "burst": 1,
+        "sent_mbit_s": 599.9,
+        "loss_percent": 36.47,
+        "received_mbit_s": 381.1,
+        "jitter_ms": 0.021,
+        "kpps_sent": 53.6
+      },
+      {
+        "offered_mbit_s": 600,
+        "flows": 4,
+        "datagram_bytes": 1400,
+        "burst": 1,
+        "sent_mbit_s": 599.9,
+        "loss_percent": 0.81,
+        "received_mbit_s": 595.0,
+        "jitter_ms": 0.084,
+        "kpps_sent": 53.6
+      }
+    ],
+    "sender_offloads": "tcp-segmentation-offload: on;generic-receive-offload: on;tx-udp-segmentation: off;rx-gro-list: off;rx-udp-gro-forwarding: off;"
+  }
+}
