@@ -1,20 +1,68 @@
 use crate::compression::maybe_decompress;
 use crate::protocol::{
-    check_frame_len, decode, read_framed, write_framed, ChunkDescriptor, FinalAck, ManifestAck,
-    ReceiverFeedbackFrame, TransferComplete, TransferManifest, MAX_CHUNK_DESCRIPTOR_BYTES,
+    check_frame_len, decode, read_framed, write_framed, ChunkDescriptor, FinalAck, LaneHello,
+    ManifestAck, ReceiverFeedbackFrame, TransferComplete, TransferManifest, LANES_METADATA_KEY,
+    MAX_CHUNK_DESCRIPTOR_BYTES,
 };
 use crate::sender::hash_file_streaming;
-use crate::transport::SctEndpoint;
+use crate::transport::{SctConnection, SctEndpoint};
 use anyhow::Result;
 use reed_solomon_erasure::galois_8::ReedSolomon;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::SeekFrom;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
+
+/// Most lanes one transfer may use.
+const MAX_LANES: usize = 64;
+
+/// Accepts this connection's data streams and hands each complete chunk frame to `tx`.
+/// At most `max_parallel` streams of the connection are read at once; `accepted` counts
+/// streams over all lanes, and none are accepted beyond `max_streams`.
+async fn read_lane_streams(
+    conn: SctConnection,
+    max_parallel: usize,
+    accepted: Arc<AtomicUsize>,
+    max_streams: usize,
+    tx: mpsc::Sender<Result<Vec<u8>>>,
+) {
+    let sem = Arc::new(Semaphore::new(max_parallel.max(1)));
+    let mut reads = JoinSet::new();
+    loop {
+        let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+        };
+        if accepted.fetch_add(1, Ordering::AcqRel) >= max_streams {
+            accepted.fetch_sub(1, Ordering::AcqRel);
+            break;
+        }
+        let mut stream = match conn.accept_data_stream().await {
+            Ok(s) => s,
+            Err(_) => {
+                accepted.fetch_sub(1, Ordering::AcqRel);
+                break;
+            }
+        };
+        let tx = tx.clone();
+        reads.spawn(async move {
+            let _permit = permit;
+            let wire = stream
+                .read_to_end(32 * 1024 * 1024)
+                .await
+                .map_err(|e| anyhow::anyhow!("uni stream read: {e}"));
+            let _ = tx.send(wire).await;
+        });
+        while reads.try_join_next().is_some() {}
+    }
+    while reads.join_next().await.is_some() {}
+}
 
 pub struct FileReceiver {
     endpoint: SctEndpoint,
@@ -196,6 +244,32 @@ impl FileReceiver {
         )
         .await?;
 
+        // Extra lanes: further connections from the same sender, each introduced by a LaneHello.
+        let lane_count = manifest
+            .metadata
+            .get(LANES_METADATA_KEY)
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, MAX_LANES);
+        let mut lanes: Vec<SctConnection> = vec![conn.clone()];
+        let mut lane_ctrl = Vec::new();
+        while lanes.len() < lane_count {
+            let next = tokio::time::timeout(Duration::from_secs(30), self.endpoint.accept()).await;
+            let Ok(Some(Ok(lane))) = next else {
+                anyhow::bail!(
+                    "expected {lane_count} lanes, got {} (no further connection)",
+                    lanes.len()
+                );
+            };
+            let (send, mut recv) = lane.accept_control_stream().await?;
+            let hello: LaneHello = read_framed(&mut recv).await?;
+            if hello.transfer_id != manifest.transfer_id {
+                anyhow::bail!("lane connection belongs to another transfer");
+            }
+            lane_ctrl.push((send, recv));
+            lanes.push(lane);
+        }
+
         let mut out = OpenOptions::new()
             .create(true)
             .truncate(!self.config.resume_partial)
@@ -224,40 +298,40 @@ impl FileReceiver {
             .saturating_mul(4)
             .saturating_add(expected_parity_streams.saturating_mul(2))
             .saturating_add(EXTRA_STREAM_HEADROOM);
-        let mut accepted_streams = 0usize;
         let max_parallel = self.config.max_parallel_chunks.max(1);
-        let mut inflight: JoinSet<Result<Vec<u8>>> = JoinSet::new();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let (frame_tx, mut frame_rx) = mpsc::channel::<Result<Vec<u8>>>(max_parallel * lanes.len());
+        let mut lane_readers = JoinSet::new();
+        for lane in &lanes {
+            lane_readers.spawn(read_lane_streams(
+                lane.clone(),
+                max_parallel,
+                accepted.clone(),
+                max_streams,
+                frame_tx.clone(),
+            ));
+        }
+        // When every lane has stopped, the channel closes.
+        drop(frame_tx);
         while received_chunks.len() < total_chunks {
-            if accepted_streams >= max_streams && inflight.is_empty() {
-                return Err(anyhow::anyhow!(
-                    "incomplete transfer: {} of {} chunk indices after {} data streams",
-                    received_chunks.len(),
-                    total_chunks,
-                    accepted_streams
-                ));
-            }
             let wire = tokio::select! {
                 biased;
-                Some(joined) = inflight.join_next(), if !inflight.is_empty() => {
-                    joined??
-                }
+                f = frame_rx.recv() => match f {
+                    Some(frame) => frame?,
+                    None => {
+                        return Err(anyhow::anyhow!(
+                            "incomplete transfer: {} of {} chunk indices after {} data streams",
+                            received_chunks.len(),
+                            total_chunks,
+                            accepted.load(Ordering::Acquire)
+                        ));
+                    }
+                },
                 d = conn.read_datagram() => {
                     d?.to_vec()
                 }
-                s = conn.accept_data_stream(),
-                    if inflight.len() < max_parallel && accepted_streams < max_streams =>
-                {
-                    let mut stream = s?;
-                    accepted_streams += 1;
-                    inflight.spawn(async move {
-                        stream
-                            .read_to_end(32 * 1024 * 1024)
-                            .await
-                            .map_err(|e| anyhow::anyhow!("uni stream read: {e}"))
-                    });
-                    continue;
-                }
             };
+            let accepted_streams = accepted.load(Ordering::Acquire);
             let fec_group = ingest_wire_frame(
                 &wire,
                 &manifest,
@@ -298,6 +372,7 @@ impl FileReceiver {
         // The sender announces completion only after its last stream. Redundant chunks (parity,
         // duplicates) may still be waiting for stream or flow-control credit, so keep declining
         // them, otherwise both sides wait for each other forever.
+        drop(frame_rx);
         let (full_hash, complete) = {
             let hash_and_complete = async {
                 let full_hash = hash_file_streaming(&temp_path).await?;
@@ -305,11 +380,17 @@ impl FileReceiver {
                 anyhow::Ok((full_hash, complete))
             };
             let decline_redundant = async {
-                inflight.abort_all();
-                while let Ok(mut stream) = conn.accept_data_stream().await {
-                    let _ = stream.stop(0u32.into());
+                lane_readers.abort_all();
+                let mut decliners = JoinSet::new();
+                for lane in lanes.clone() {
+                    decliners.spawn(async move {
+                        while let Ok(mut stream) = lane.accept_data_stream().await {
+                            let _ = stream.stop(0u32.into());
+                        }
+                    });
                 }
-                // Connection gone: let the control stream report it.
+                while decliners.join_next().await.is_some() {}
+                // Connections gone: let the control stream report it.
                 std::future::pending::<()>().await
             };
             tokio::select! {

@@ -7,15 +7,16 @@ use crate::adaptive::{
 use crate::compression::maybe_compress;
 use crate::metrics::SctMetrics;
 use crate::protocol::{
-    encode, read_framed, write_framed, ChunkDescriptor, CompressionType, FinalAck, ManifestAck,
-    ReceiverFeedbackFrame, TransferComplete, TransferManifest,
+    encode, read_framed, write_framed, ChunkDescriptor, CompressionType, FinalAck, LaneHello,
+    ManifestAck, ReceiverFeedbackFrame, TransferComplete, TransferManifest, LANES_METADATA_KEY,
 };
-use crate::transport::SctConnection;
+use crate::transport::{SctConnection, SctEndpoint};
 use anyhow::Result;
 use bytes::Bytes;
 use quinn::WriteError;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -33,6 +34,12 @@ const BACKLOG_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct FileSender {
     connection: SctConnection,
+    /// Endpoints for extra connections ("lanes"), each its own UDP socket. They connect once
+    /// the receiver has accepted the manifest; the receiver accepts them only then.
+    lane_endpoints: Vec<SctEndpoint>,
+    lane_target: Option<(SocketAddr, String)>,
+    /// Extra connections, chunks are spread over these and the main one.
+    lanes: StdMutex<Vec<SctConnection>>,
     config: SenderConfig,
 }
 
@@ -73,7 +80,35 @@ impl Default for SenderConfig {
 
 impl FileSender {
     pub fn new(connection: SctConnection, config: SenderConfig) -> Self {
-        Self { connection, config }
+        Self {
+            connection,
+            lane_endpoints: Vec::new(),
+            lane_target: None,
+            lanes: StdMutex::new(Vec::new()),
+            config,
+        }
+    }
+
+    /// Also send over one extra connection per endpoint, to the same receiver. Each endpoint
+    /// should have its own UDP socket, so that the network sees separate flows.
+    pub fn with_lanes(
+        mut self,
+        endpoints: Vec<SctEndpoint>,
+        addr: SocketAddr,
+        server_name: &str,
+    ) -> Self {
+        self.lane_endpoints = endpoints;
+        self.lane_target = Some((addr, server_name.to_string()));
+        self
+    }
+
+    /// The extra connections of the last transfer (for statistics).
+    pub fn lane_connections(&self) -> Vec<SctConnection> {
+        self.lanes.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+
+    fn lane_list(&self) -> Vec<SctConnection> {
+        self.lane_connections()
     }
 
     /// RS block width for manifest + [`AutopilotRuntime::fec`]. Must stay in sync with `send_adaptive`.
@@ -131,7 +166,14 @@ impl FileSender {
             checksum_algorithm: sct_proto::ChecksumAlg::Blake3,
             file_checksum: checksum,
             compression: self.config.compression.clone(),
-            metadata: HashMap::new(),
+            metadata: if self.lane_endpoints.is_empty() {
+                HashMap::new()
+            } else {
+                HashMap::from([(
+                    LANES_METADATA_KEY.to_string(),
+                    (self.lane_endpoints.len() + 1).to_string(),
+                )])
+            },
             data_shards: fec.data_shards,
             parity_shards: fec.parity_shards,
         };
@@ -146,6 +188,29 @@ impl FileSender {
             ));
         }
         let skip: HashSet<u64> = ack.received_chunks.iter().copied().collect();
+        // Introduce each extra lane; the streams stay open until the transfer ends.
+        // Connect each lane and introduce it before the next: the receiver accepts them in turn.
+        let mut lane_ctrl = Vec::with_capacity(self.lane_endpoints.len());
+        if let Some((addr, name)) = &self.lane_target {
+            let mut connected = Vec::with_capacity(self.lane_endpoints.len());
+            for (i, ep) in self.lane_endpoints.iter().enumerate() {
+                let lane = ep.connect(*addr, name).await?;
+                let (mut send, recv) = lane.open_control_stream().await?;
+                write_framed(
+                    &mut send,
+                    &LaneHello {
+                        transfer_id: manifest.transfer_id,
+                        lane: (i + 1) as u32,
+                    },
+                )
+                .await?;
+                lane_ctrl.push((send, recv));
+                connected.push(lane);
+            }
+            if let Ok(mut l) = self.lanes.lock() {
+                *l = connected;
+            }
+        }
 
         // Delta-Skip: hash each local chunk from disk (no whole-file buffer).
         let skip: HashSet<u64> = if !ack.chunk_hashes.is_empty() {
@@ -194,6 +259,7 @@ impl FileSender {
                 }
             }
         }
+        drop(lane_ctrl);
         if let Some(ref m) = self.config.prometheus {
             m.transfers_completed.inc();
             m.transfer_duration_seconds
@@ -217,7 +283,9 @@ impl FileSender {
     ) -> Result<(TransferMetrics, u64, f64, u64)> {
         let (stream_tx, mut stream_rx) = mpsc::unbounded_channel::<Packet>();
         let (dgram_tx, mut dgram_rx) = mpsc::unbounded_channel::<Packet>();
-        let stream_conn = self.connection.clone();
+        let stream_conns: Vec<SctConnection> = std::iter::once(self.connection.clone())
+            .chain(self.lane_list())
+            .collect();
         let dgram_conn = self.connection.clone();
         let feedback_state = Arc::new(Mutex::new(None::<ReceiverFeedbackFrame>));
         let feedback_listener_conn = self.connection.clone();
@@ -239,7 +307,7 @@ impl FileSender {
         let stream_task = tokio::spawn(async move {
             pump_packets(
                 &mut stream_rx,
-                stream_conn,
+                stream_conns,
                 PathKind::Stream,
                 max_par,
                 stream_err,
@@ -252,7 +320,7 @@ impl FileSender {
         let dgram_task = tokio::spawn(async move {
             pump_packets(
                 &mut dgram_rx,
-                dgram_conn,
+                vec![dgram_conn],
                 PathKind::Datagram,
                 max_par,
                 dgram_err,
@@ -376,7 +444,10 @@ impl FileSender {
             self.emit_progress(sent, total_size, start);
             packets.push(self.make_data_packet(idx, payload, chunk_len, manifest, 100));
             if packets.len() >= batch_size {
-                backlog.wait_below(BACKLOG_BYTES).await;
+                // More lanes keep more data in flight; capped so memory stays bounded.
+                backlog
+                    .wait_below(BACKLOG_BYTES * (self.lane_endpoints.len() + 1).min(4))
+                    .await;
                 self.flush_batch(
                     &mut runtime,
                     &mut packets,
@@ -625,26 +696,36 @@ impl Backlog {
     }
 }
 
+/// Writes each packet on its own stream. With several connections (lanes), each packet goes to
+/// the lane with the fewest unfinished streams, so a slower lane gets less.
 async fn pump_packets(
     rx: &mut mpsc::UnboundedReceiver<Packet>,
-    conn: SctConnection,
+    conns: Vec<SctConnection>,
     kind: PathKind,
     max_parallel: usize,
     first_err: Arc<StdMutex<Option<String>>>,
     backlog: Arc<Backlog>,
 ) {
-    let sem = Arc::new(Semaphore::new(max_parallel.max(1)));
+    let lanes = conns.len().max(1);
+    let sem = Arc::new(Semaphore::new(max_parallel.max(1) * lanes));
+    let busy: Arc<Vec<AtomicUsize>> = Arc::new((0..lanes).map(|_| AtomicUsize::new(0)).collect());
     let mut join = JoinSet::new();
     while let Some(pkt) = rx.recv().await {
         let permit = match sem.clone().acquire_owned().await {
             Ok(p) => p,
             Err(_) => break,
         };
-        let c = conn.clone();
+        let lane = (0..lanes)
+            .min_by_key(|&i| busy[i].load(Ordering::Acquire))
+            .unwrap_or(0);
+        busy[lane].fetch_add(1, Ordering::AcqRel);
+        let c = conns[lane].clone();
+        let busy = busy.clone();
         let err = first_err.clone();
         let backlog = backlog.clone();
         join.spawn(async move {
             let _permit = permit;
+            let _lane = LaneSlot(busy, lane);
             let len = pkt.payload.len();
             if let Err(e) = write_packet_on_path(&c, pkt.payload, kind).await {
                 if let Ok(mut g) = err.lock() {
@@ -659,6 +740,15 @@ async fn pump_packets(
         while join.try_join_next().is_some() {}
     }
     while join.join_next().await.is_some() {}
+}
+
+/// Frees a lane slot when the stream write ends, also on error or abort.
+struct LaneSlot(Arc<Vec<AtomicUsize>>, usize);
+
+impl Drop for LaneSlot {
+    fn drop(&mut self) {
+        self.0[self.1].fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 async fn write_packet_on_path(

@@ -9,6 +9,17 @@ pub use sct_proto::{
     TransferComplete, TransferManifest,
 };
 
+/// Manifest metadata key: number of QUIC connections ("lanes") the sender spreads the chunks
+/// over. Each lane is its own UDP flow; paths that limit packets per flow carry more in total.
+pub const LANES_METADATA_KEY: &str = "sct.lanes";
+
+/// First frame on an extra lane's control stream: which transfer the connection belongs to.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct LaneHello {
+    pub transfer_id: [u8; 16],
+    pub lane: u32,
+}
+
 /// Control-plane frames (manifest, acks, feedback). Chunk hashes for a 20 GiB / 4 MiB
 /// transfer are ~160 KiB; 64 MiB leaves headroom without allowing a 4 GiB alloc DoS.
 pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024 * 1024;
