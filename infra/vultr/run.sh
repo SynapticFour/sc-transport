@@ -14,6 +14,7 @@
 #   PROBE_ONLY (1 = path probes and TCP in memory only, no file transfers),
 #   SENDER_QDISC (tc qdisc on the sender for all transfers, e.g. fq),
 #   RECEIVER_RPS (1 = Receive Packet Steering over all CPUs on the receiver),
+#   METAL (1 = bare metal servers, no hypervisor; set PLANS to bare metal plans),
 #   PLANS (Vultr plans in order of preference, e.g. vhf-4c-16gb; default in vultr.py),
 #   SKIP_FAILING (1 by default: a tool that fails in run 1 is skipped later; 0 to keep trying),
 #      MAX_USD (1), SCT_BINARY (Linux binary; without it the sender builds SCT_REF), SCT_REF (main),
@@ -31,6 +32,8 @@ esac
 common=(--from "$FROM" --to "$TO" --ttl "${TTL_HOURS:-3}" --max-usd "${MAX_USD:-1}")
 # PLANS: Vultr plans in order of preference for all servers (default in vultr.py), e.g. vhf-4c-16gb.
 [ -n "${PLANS:-}" ] && common+=(--plans "$PLANS")
+# METAL=1: bare metal servers (PLANS then names bare metal plans, e.g. vbm-4c-32gb).
+[ -n "${METAL:-}" ] && common+=(--metal)
 python3 infra/vultr/vultr.py plan "${common[@]}"
 [ "${1:-}" = "--dry-run" ] && exit 0
 

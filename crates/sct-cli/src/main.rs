@@ -27,8 +27,12 @@ enum Command {
         endpoint: String,
         #[arg(long, value_enum, default_value_t = CompressionArg::Auto)]
         compression: CompressionArg,
-        #[arg(long, default_value_t = 16)]
-        parallel: usize,
+        /// Streams in flight per lane. Default: $SCT_PARALLEL, else 16.
+        #[arg(long)]
+        parallel: Option<usize>,
+        /// Chunk size in MiB (one stream per chunk). Default: $SCT_CHUNK_MB, else 4.
+        #[arg(long)]
+        chunk_mb: Option<usize>,
         #[arg(long)]
         bandwidth: Option<u64>,
         /// QUIC connections ("lanes") to spread the chunks over, each its own UDP flow.
@@ -102,6 +106,7 @@ async fn main() -> Result<()> {
             endpoint,
             compression,
             parallel,
+            chunk_mb,
             bandwidth,
             lanes,
             redundancy,
@@ -116,6 +121,19 @@ async fn main() -> Result<()> {
                     file_or_dir.display()
                 );
             }
+            let env_usize = |name: &str| {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+            };
+            let parallel = parallel
+                .or_else(|| env_usize("SCT_PARALLEL"))
+                .unwrap_or(16)
+                .clamp(1, 1024);
+            let chunk_mb = chunk_mb
+                .or_else(|| env_usize("SCT_CHUNK_MB"))
+                .unwrap_or(4)
+                .clamp(1, 64);
             let parsed = parse_endpoint(&endpoint)?;
             let bar = ProgressBar::new_spinner();
             if !quiet && !as_json {
@@ -148,6 +166,7 @@ async fn main() -> Result<()> {
                 conn,
                 SenderConfig {
                     max_parallel_chunks: parallel,
+                    chunk_size: chunk_mb * 1024 * 1024,
                     redundancy,
                     compression: selected,
                     require_final_ack: verify,
@@ -200,6 +219,7 @@ async fn main() -> Result<()> {
                         "udp_rx_datagrams": sum!(udp_rx.datagrams),
                         "udp_rx_ios": sum!(udp_rx.ios),
                         "parallel": parallel,
+                        "chunk_mb": chunk_mb,
                         "lanes": lanes,
                         "per_lane": all.iter().map(|s| json!({
                             "sent_packets": s.path.sent_packets,
