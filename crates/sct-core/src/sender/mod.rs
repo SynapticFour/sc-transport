@@ -710,12 +710,16 @@ async fn pump_packets(
     let sem = Arc::new(Semaphore::new(max_parallel.max(1) * lanes));
     let busy: Arc<Vec<AtomicUsize>> = Arc::new((0..lanes).map(|_| AtomicUsize::new(0)).collect());
     let mut join = JoinSet::new();
+    let mut rotate = 0usize;
     while let Some(pkt) = rx.recv().await {
         let permit = match sem.clone().acquire_owned().await {
             Ok(p) => p,
             Err(_) => break,
         };
+        // Fewest unfinished chunks; ties go round-robin, not always to lane 0.
+        rotate = (rotate + 1) % lanes;
         let lane = (0..lanes)
+            .map(|k| (rotate + k) % lanes)
             .min_by_key(|&i| busy[i].load(Ordering::Acquire))
             .unwrap_or(0);
         busy[lane].fetch_add(1, Ordering::AcqRel);
@@ -727,14 +731,27 @@ async fn pump_packets(
             let _permit = permit;
             let _lane = LaneSlot(busy, lane);
             let len = pkt.payload.len();
-            if let Err(e) = write_packet_on_path(&c, pkt.payload, kind).await {
-                if let Ok(mut g) = err.lock() {
-                    if g.is_none() {
-                        *g = Some(e.to_string());
+            match write_packet_on_path(&c, pkt.payload, kind).await {
+                Ok(stream) => {
+                    backlog.sub(len);
+                    // With several lanes, the slot stays taken until the receiver has the whole
+                    // chunk: a write completes once quinn buffers it, so without this every
+                    // lane looks idle and the first lane would get all the chunks.
+                    if lanes > 1 {
+                        if let Some(stream) = stream {
+                            let _ = stream.stopped().await;
+                        }
                     }
                 }
+                Err(e) => {
+                    if let Ok(mut g) = err.lock() {
+                        if g.is_none() {
+                            *g = Some(e.to_string());
+                        }
+                    }
+                    backlog.sub(len);
+                }
             }
-            backlog.sub(len);
         });
         // Reap finished sends so the set does not grow with the file.
         while join.try_join_next().is_some() {}
@@ -751,11 +768,13 @@ impl Drop for LaneSlot {
     }
 }
 
+/// Writes the chunk on a new stream; returns the finished stream (None if the receiver
+/// declined it), so the caller can wait until the receiver has read it.
 async fn write_packet_on_path(
     connection: &SctConnection,
     payload: Bytes,
     kind: PathKind,
-) -> Result<()> {
+) -> Result<Option<quinn::SendStream>> {
     if kind == PathKind::Datagram {
         if let Some(cap) = connection.max_datagram_size() {
             if payload.len() <= cap {
@@ -767,12 +786,14 @@ async fn write_packet_on_path(
     }
     let mut data = connection.open_data_stream().await?;
     match data.write_all(&payload).await {
-        Ok(()) => data.finish()?,
+        Ok(()) => {
+            data.finish()?;
+            Ok(Some(data))
+        }
         // The receiver already has every chunk and declined this redundant one.
-        Err(WriteError::Stopped(_)) => {}
-        Err(e) => return Err(e.into()),
+        Err(WriteError::Stopped(_)) => Ok(None),
+        Err(e) => Err(e.into()),
     }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

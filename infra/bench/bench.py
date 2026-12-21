@@ -42,7 +42,8 @@ TOOLS = FILE_TOOLS + ["tcp-cubic-1", "tcp-cubic-8", "tcp-bbr-1"]
 # tool name -> environment for `sct send` (see congestion_factory_from_env in sct-core).
 SCT_VARIANTS = {}
 NETEM_DEV = "dev=$(ip -o route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == \"dev\") print $(i + 1)}')"
-GAIN_ENV = {"cwnd": "SCT_CC_CWND_GAIN", "startup": "SCT_CC_STARTUP_GAIN", "drain": "SCT_CC_DRAIN_GAIN"}
+GAIN_ENV = {"cwnd": "SCT_CC_CWND_GAIN", "startup": "SCT_CC_STARTUP_GAIN", "drain": "SCT_CC_DRAIN_GAIN",
+            "loss": "SCT_CC_LOSS_THRESH", "beta": "SCT_CC_LOSS_BETA"}
 
 
 def parse_variants(spec):
@@ -63,6 +64,11 @@ def parse_variants(spec):
                     raise SystemExit(f"--sct-variants: {g!r} (lanes 1-64)")
                 env.append(f"SCT_LANES={n}")
                 name += f"-lanes{n}"
+                continue
+            if g == "coupled":
+                # One loss-aware window bound shared by all lanes (SCT_CC_COUPLED=1; needs loss=).
+                env.append("SCT_CC_COUPLED=1")
+                name += "-coupled"
                 continue
             if g == "nogso":
                 # One datagram per send call instead of GSO batches (SCT_GSO=0).
