@@ -269,6 +269,25 @@ fn apply_sparq_quinn_transport(
     if std::env::var("SCT_GSO").is_ok_and(|v| v == "0") {
         transport.enable_segmentation_offload(false);
     }
+    // Fewer ACKs (QUIC ACK frequency extension): SCT_ACK_FREQ=N asks the peer to acknowledge
+    // every N ack-eliciting packets instead of every 2. Off by default. Loopback, 300 MB:
+    // 975 Mbit/s without, 1447-2234 with N=8, 1891 with N=12; N>=16 stalled the end of the
+    // transfer in local tests (not yet understood), so keep N <= 12.
+    if let Some(n) = std::env::var("SCT_ACK_FREQ")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&n| n >= 1)
+    {
+        let mut ack = quinn::AckFrequencyConfig::default();
+        ack.ack_eliciting_threshold(n.into());
+        if let Some(ms) = std::env::var("SCT_ACK_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            ack.max_ack_delay(Some(Duration::from_millis(ms)));
+        }
+        transport.ack_frequency_config(Some(ack));
+    }
     transport.keep_alive_interval(Some(Duration::from_secs(
         config.keep_alive_interval_secs as u64,
     )));
