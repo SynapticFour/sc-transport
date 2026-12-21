@@ -14,6 +14,13 @@ pub struct SciBbrConfig {
     pub probe_rtt_cwnd_gain: f64,
     pub initial_cwnd_packets: u64,
     pub target_cwnd_headroom: f64,
+    /// Loss share of a round above which the window gets an upper bound (BBRv2/v3
+    /// `inflight_hi`, loss threshold 2 %). 0 = off: loss does not limit the window.
+    pub loss_threshold: f64,
+    /// Upper bound after such a round: this share of the window at the time (BBR beta 0.7).
+    pub loss_beta: f64,
+    /// Rounds without excess loss raise the bound by this share.
+    pub loss_probe_up: f64,
 }
 
 impl Default for SciBbrConfig {
@@ -27,9 +34,36 @@ impl Default for SciBbrConfig {
             probe_rtt_cwnd_gain: 0.5,
             initial_cwnd_packets: 10,
             target_cwnd_headroom: 1.0,
+            loss_threshold: 0.0,
+            loss_beta: 0.7,
+            loss_probe_up: 0.02,
         }
     }
 }
+
+/// Window bound shared by all connections of one process ("lanes" of one transfer), for the
+/// loss-aware mode with `SCT_CC_COUPLED=1`. Independent bounds cut together when the lanes
+/// share a limit (all see loss at once) and leave the path idle; the shared bound is cut at
+/// most once per round trip and split evenly.
+#[derive(Debug, Default)]
+struct LaneGroup {
+    windows: std::collections::HashMap<u64, u64>,
+    hi_total: Option<u64>,
+    last_cut: Option<Instant>,
+}
+
+fn lane_group() -> Option<&'static std::sync::Mutex<LaneGroup>> {
+    static GROUP: std::sync::OnceLock<Option<std::sync::Mutex<LaneGroup>>> =
+        std::sync::OnceLock::new();
+    GROUP
+        .get_or_init(|| {
+            (std::env::var("SCT_CC_COUPLED").ok().as_deref() == Some("1"))
+                .then(|| std::sync::Mutex::new(LaneGroup::default()))
+        })
+        .as_ref()
+}
+
+static NEXT_LANE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BbrState {
@@ -68,6 +102,10 @@ pub struct ScientificBbrController {
     round_lost_bytes: u64,
     round_app_limited: bool,
     app_limited_samples: u64,
+    /// Upper bound on the window after a round with loss above `loss_threshold`.
+    inflight_hi: Option<u64>,
+    /// Key in the shared lane group (coupled mode).
+    lane_id: u64,
 }
 
 impl ScientificBbrController {
@@ -94,6 +132,8 @@ impl ScientificBbrController {
             round_lost_bytes: 0,
             round_app_limited: false,
             app_limited_samples: 0,
+            inflight_hi: None,
+            lane_id: NEXT_LANE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -139,6 +179,17 @@ impl ScientificBbrController {
         // Far above random path loss: the bottleneck queue is full. The floor keeps a few early
         // losses on a still small window from ending Startup.
         let overrun = lost > self.mtu * 32 && lost * 10 > self.round_acked_bytes;
+        // The window that was in flight when the loss happened (BBR's inflight at loss).
+        let cwnd_at_loss = self.cwnd;
+        let round_total = self.round_acked_bytes.saturating_add(lost);
+        let loss_share = if round_total > 0 {
+            lost as f64 / round_total as f64
+        } else {
+            0.0
+        };
+        let excess_loss = self.config.loss_threshold > 0.0
+            && lost > self.mtu * 4
+            && loss_share > self.config.loss_threshold;
         self.round_acked_bytes = 0;
         self.round_start = now;
 
@@ -201,6 +252,52 @@ impl ScientificBbrController {
                     self.state = BbrState::ProbeBw;
                     self.cwnd = (self.config.cwnd_gain * bdp) as u64;
                 }
+            }
+        }
+        let group = if self.config.loss_threshold > 0.0 {
+            lane_group()
+        } else {
+            None
+        };
+        if let Some(group) = group {
+            if let Ok(mut g) = group.lock() {
+                g.windows.insert(self.lane_id, self.cwnd);
+                let lanes = g.windows.len().max(1) as u64;
+                let rtt = self.min_rtt.min(Duration::from_secs(1));
+                if excess_loss
+                    && g.last_cut
+                        .is_none_or(|t| now.saturating_duration_since(t) > rtt)
+                {
+                    g.windows.insert(self.lane_id, cwnd_at_loss);
+                    let total: u64 = g.windows.values().sum();
+                    let bound = (total as f64 * self.config.loss_beta) as u64;
+                    g.hi_total = Some(g.hi_total.map_or(bound, |hi| hi.min(bound)));
+                    g.last_cut = Some(now);
+                } else if !excess_loss {
+                    if let Some(hi) = g.hi_total {
+                        let up = ((hi as f64 * self.config.loss_probe_up / lanes as f64) as u64)
+                            .max(self.mtu);
+                        g.hi_total = Some(hi.saturating_add(up));
+                    }
+                }
+                if let Some(hi) = g.hi_total {
+                    self.cwnd = self.cwnd.min(hi / lanes);
+                }
+            }
+        } else if self.config.loss_threshold > 0.0 {
+            if excess_loss {
+                let bound = (cwnd_at_loss as f64 * self.config.loss_beta) as u64;
+                self.inflight_hi = Some(match self.inflight_hi {
+                    Some(hi) => hi.min(bound).max(bound / 2),
+                    None => bound,
+                });
+            } else if let Some(hi) = self.inflight_hi {
+                // Probe upward again while the loss stays below the threshold.
+                let up = ((hi as f64 * self.config.loss_probe_up) as u64).max(self.mtu);
+                self.inflight_hi = Some(hi.saturating_add(up));
+            }
+            if let Some(hi) = self.inflight_hi {
+                self.cwnd = self.cwnd.min(hi);
             }
         }
         self.cwnd = self.cwnd.max(self.mtu * 4);
@@ -403,6 +500,31 @@ mod tests {
         assert!((0.8..1.3).contains(&ratio), "ratio={ratio}");
         let bdp = path_bps / 8.0 * rtt.as_secs_f64();
         assert!((c.window() as f64) < bdp * 3.0, "window={}", c.window());
+    }
+
+    #[test]
+    fn loss_threshold_bounds_the_window_after_a_lossy_round() {
+        let cfg = Arc::new(SciBbrConfig {
+            loss_threshold: 0.02,
+            ..SciBbrConfig::default()
+        });
+        let t0 = Instant::now();
+        let mut c = ScientificBbrController::new(cfg, t0, 1200);
+        let rtt = Duration::from_millis(50);
+        // Grow for a few rounds without loss.
+        for r in 1..=6u32 {
+            c.on_acked(1200 * 200, rtt, t0 + rtt * r, false);
+        }
+        let before = c.window();
+        // A round with 20 % loss.
+        c.on_congestion_event(t0, t0, false, 1200 * 50);
+        c.on_acked(1200 * 200, rtt, t0 + rtt * 7, false);
+        assert!(
+            c.window() <= (before as f64 * 0.7) as u64 + 1200,
+            "{} vs {}",
+            c.window(),
+            before
+        );
     }
 
     #[test]

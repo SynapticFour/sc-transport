@@ -251,6 +251,9 @@ fn congestion_factory_from_env() -> Arc<dyn quinn::congestion::ControllerFactory
     gain("SCT_CC_CWND_GAIN", &mut cfg.cwnd_gain);
     gain("SCT_CC_STARTUP_GAIN", &mut cfg.startup_gain);
     gain("SCT_CC_DRAIN_GAIN", &mut cfg.drain_gain);
+    // Loss-aware upper bound (off by default): e.g. SCT_CC_LOSS_THRESH=0.02.
+    gain("SCT_CC_LOSS_THRESH", &mut cfg.loss_threshold);
+    gain("SCT_CC_LOSS_BETA", &mut cfg.loss_beta);
     Arc::new(cfg)
 }
 
