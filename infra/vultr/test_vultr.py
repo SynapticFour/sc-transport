@@ -38,6 +38,7 @@ def handler(fake):
                 "/regions/jnb/availability": {"available_plans": ["vhf-2c-4gb"]},
                 "/os": {"os": [{"id": 2284, "name": "Ubuntu 24.04 LTS x64"}]},
                 "/instances": {"instances": list(fake.instances.values())},
+                "/bare-metals": {"bare_metals": []},
                 "/firewalls": {"firewall_groups": list(fake.firewalls.values())},
                 "/ssh-keys": {"ssh_keys": list(fake.keys.values())},
             }
