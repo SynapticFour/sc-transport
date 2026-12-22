@@ -39,15 +39,15 @@ Status: **measured** (we have numbers), **excluded** (shown not to limit), **ope
 
 | # | Candidate | Status | How the plan covers it |
 |---|---|---|---|
-| S1 | Whole-file BLAKE3 before sending and after receiving | measured: ~0.4–0.8 s per GB each | **risk at 10 Gbit/s** (1 GB in 0.8 s → hashing doubles time). Fix before bare metal: chunk-hash tree |
+| S1 | Whole-file BLAKE3 before sending and after receiving | measured: ~0.4–0.8 s per GB each on one core | **fixed (PR #97)**: mmap + all cores (BLAKE3 tree mode, same digest, protocol unchanged); the time stays in the wall clock, so it is part of every sct result |
 | S2 | Per-chunk BLAKE3 + framing on one sender task | **risk at 10 Gbit/s** (~1–3 GB/s per core) | sender busiest-thread CPU; chunk size variant |
 | S3 | Receiver ingest: hash + seek + write in one loop | **risk at 10 Gbit/s** | receiver busiest thread; per-lane parallel ingest if it saturates |
 | S4 | quinn: one connection = one driver task (crypto, ACKs) | measured: ≤ 0.35 core at 1.2 Gbit/s | lanes spread it; busiest thread column |
-| S5 | ACK processing / ACK rate | measured: large on loopback | ack=8, ack=12 variants (≥16 bug to fix first) |
-| S6 | Connection flow control: 64 MiB window per lane | **risk**: one lane max 64 MiB/RTT (≈6.4 Gbit/s at 80 ms, 1.8 Gbit/s at 280 ms) | long-RTT receiver; raise window for lanes=1 variant |
+| S5 | ACK processing / ACK rate | measured: large on loopback | **≥16 stall fixed (PR #97)**: window fell to 4 packets and the peer acked only on its delay timer; with `SCT_ACK_FREQ=N` the window floor is 2N+2 packets. Loopback 1 GB: ack=64 2541 vs 1775 Mbit/s. Variants ack=8/16/32 |
+| S6 | Connection flow control: 64 MiB window per lane | **risk**: one lane max 64 MiB/RTT (≈6.4 Gbit/s at 80 ms, 1.8 Gbit/s at 280 ms) | `SCT_CONN_WINDOW_MB` / `SCT_STREAM_WINDOW_MB` (PR #97): bench `win=`/`swin=` for the sender and `receiver_env` for the receiver (the receiver's window is the one that limits) |
 | S7 | Stream window 8 MiB, 16 streams × 4 MiB per lane | fine so far | par=64, chunk=16 variants |
-| S8 | Congestion control: SciBBR overshoot, 15–20 % loss with many lanes | measured | sci vs bbr vs cubic; FASP-style delay-based mode (to build) |
-| S9 | Lanes connect one after another (1–2 RTT each) | open: ~8 × 1.5 RTT ≈ 1–3 s for 8 lanes at long RTT | measure startup; connect lanes in parallel (receiver accepts in turn today) |
+| S8 | Congestion control: SciBBR overshoot, 15–20 % loss with many lanes | measured | sci vs bbr vs cubic; loss-bound variant `loss=0.02`. A FASP-style delay-based mode is deferred: the losses we measured come from policers (drops without queueing delay), which a delay signal does not see; it becomes worth building only if bare metal shows queue-driven loss |
+| S9 | Lanes connect one after another (1–2 RTT each) | **fixed (PR #97)**: lanes connect concurrently, ~1 handshake for all | startup included in wall time |
 | S10 | MTU 1452 (PMTU discovery), GSO batch size | open | `sct_mtu`, datagrams per send call in counters |
 | S11 | Lane balancing | fixed (PR #94) | per-lane counters in `--json` |
 | S12 | Small files / many files | open, not in scope of this run | separate run later |
@@ -64,12 +64,15 @@ Status: **measured** (we have numbers), **excluded** (shown not to limit), **ope
 
 ## Code work before the bare metal run
 
-1. S1: replace the two whole-file hashes by a hash over the chunk hashes (protocol change).
-2. S5: find the ACK-frequency stall at ≥ 16.
-3. S6: lane-count-aware connection window (keep 64 MiB × lanes bounded).
-4. S9: connect lanes concurrently.
-5. S8: delay-based (FASP-style) rate mode as an opt-in variant, measured locally first.
-6. Rehearse the full plan on cheap VMs with small sizes (≈ $0.10) so no bare metal time is lost to script errors.
+| # | Item | Status |
+|---|---|---|
+| 1 | S1 whole-file hashes | done (PR #97): parallel mmap hashing instead of a protocol change |
+| 2 | S5 ACK-frequency stall ≥ 16 | done (PR #97) |
+| 3 | S6 window | done as opt-in overrides (PR #97); defaults unchanged |
+| 4 | S9 concurrent lane connect | done (PR #97) |
+| 5 | S8 delay-based mode | deferred, see S8 |
+| 6 | Rehearsal on cheap VMs with small sizes (≈ $0.10) | see "Rehearsal" below |
+| 7 | S2/S3 per-chunk hashing on one task | open: watch busiest-thread CPU in stage A; parallelise only if it is the limit |
 
 ## Scenario catalogue
 
@@ -82,7 +85,7 @@ Axes:
 |---|---|---|
 | Path (RTT) | ewr, sgp, syd | 3 |
 | netem on sender | none, loss 0.1 %, loss 1 %, delay +50 ms (ewr only) | 3–4 |
-| Tool | sct lanes 1/2/4/8/16/32; sct 8 lanes with bbr, cubic, ack=8, ack=12, nogso, par=64, chunk=16; TCP x1, TCP x8, TLS x1, TLS x8; rsync | 20 |
+| Tool | sct lanes 1/2/4/8/16/32; sct 8 lanes with bbr, cubic, ack=16, ack=32, nogso, par=64, chunk=16; sct lanes=1 win=512 (syd); TCP x1, TCP x8, TLS x1, TLS x8; rsync | 21 |
 | Size | 1 GB, 10 GB | 2 |
 | Path probes | UDP ladder 1/2/3/5 Gbit/s, 700 B, 16 flows; TCP x1/x8 memory, BBR | per path |
 

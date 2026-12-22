@@ -253,21 +253,43 @@ impl FileReceiver {
             .clamp(1, MAX_LANES);
         let mut lanes: Vec<SctConnection> = vec![conn.clone()];
         let mut lane_ctrl = Vec::new();
-        while lanes.len() < lane_count {
-            let next = tokio::time::timeout(Duration::from_secs(30), self.endpoint.accept()).await;
-            let Ok(Some(Ok(lane))) = next else {
-                anyhow::bail!(
-                    "expected {lane_count} lanes, got {} (no further connection)",
-                    lanes.len()
-                );
-            };
-            let (send, mut recv) = lane.accept_control_stream().await?;
-            let hello: LaneHello = read_framed(&mut recv).await?;
-            if hello.transfer_id != manifest.transfer_id {
-                anyhow::bail!("lane connection belongs to another transfer");
+        if lane_count > 1 {
+            // Take the lane connection attempts as they arrive and finish their handshakes
+            // concurrently, so N lanes cost about one round trip, not N.
+            let mut pending = JoinSet::new();
+            for _ in 1..lane_count {
+                let next =
+                    tokio::time::timeout(Duration::from_secs(30), self.endpoint.accept_incoming())
+                        .await;
+                let Ok(Some(incoming)) = next else {
+                    anyhow::bail!(
+                        "expected {lane_count} lanes, got {} connection attempts",
+                        1 + pending.len()
+                    );
+                };
+                pending.spawn(async move {
+                    let lane = crate::transport::complete_incoming(incoming).await?;
+                    let (send, mut recv) = lane.accept_control_stream().await?;
+                    let hello: LaneHello = read_framed(&mut recv).await?;
+                    anyhow::Ok((hello, lane, send, recv))
+                });
             }
-            lane_ctrl.push((send, recv));
-            lanes.push(lane);
+            let mut joined = Vec::with_capacity(lane_count - 1);
+            while let Some(r) = tokio::time::timeout(Duration::from_secs(30), pending.join_next())
+                .await
+                .map_err(|_| anyhow::anyhow!("lane handshake timed out"))?
+            {
+                let (hello, lane, send, recv) = r??;
+                if hello.transfer_id != manifest.transfer_id {
+                    anyhow::bail!("lane connection belongs to another transfer");
+                }
+                joined.push((hello.lane, lane, send, recv));
+            }
+            joined.sort_by_key(|j| j.0);
+            for (_, lane, send, recv) in joined {
+                lanes.push(lane);
+                lane_ctrl.push((send, recv));
+            }
         }
 
         let mut out = OpenOptions::new()

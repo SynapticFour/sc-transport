@@ -48,6 +48,9 @@ on:
       tcp_parallel:
         description: "Also send each file over N TCP and N TLS connections (fair comparison for sct lanes), e.g. 8"
         default: ""
+      receiver_env:
+        description: "Environment for sct recv, e.g. 'SCT_CONN_WINDOW_MB=256 SCT_STREAM_WINDOW_MB=32' (empty = none)"
+        default: ""
       ttl_hours:
         description: "Server lifetime before the janitor deletes them (empty = automatic: 3, or 5 with variants)"
         default: ""
@@ -113,6 +116,7 @@ jobs:
       IN_NETEM_SET: ${{ inputs.netem_set }}
       IN_TCP_PARALLEL: ${{ inputs.tcp_parallel }}
       IN_TTL_HOURS: ${{ inputs.ttl_hours }}
+      IN_RECEIVER_ENV: ${{ inputs.receiver_env }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -133,7 +137,7 @@ jobs:
             MODE="$IN_MODE" FROM="$IN_FROM" TO="$IN_TO" SIZES="$IN_SIZES" REPEATS="$IN_REPEATS" MAX_USD="$IN_MAX_USD"
             SCT_VARIANTS="$IN_SCT_VARIANTS" NETEM="$IN_NETEM" UDP_LADDER="$IN_UDP_LADDER" PROBE_ONLY="$IN_PROBE_ONLY"
             SENDER_QDISC="$IN_SENDER_QDISC" PLANS="$IN_PLANS" RECEIVER_RPS="$IN_RECEIVER_RPS" METAL="$IN_METAL"
-            NETEM_SET="$IN_NETEM_SET" TCP_PARALLEL="$IN_TCP_PARALLEL"
+            NETEM_SET="$IN_NETEM_SET" TCP_PARALLEL="$IN_TCP_PARALLEL" RECEIVER_ENV="$IN_RECEIVER_ENV"
           fi
           [ "$MODE" = campaign ] && TTL_HOURS=5
           # Runs with extra sct variants took over 3 h; the janitor must not delete the servers mid-run.

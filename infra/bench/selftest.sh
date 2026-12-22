@@ -22,13 +22,13 @@ ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end
 
 python3 infra/bench/bench.py --sender "root@$(ip a)" --receiver "root@$(ip b)" --key "$tmp/key" \
   --binary "$sct" --sizes 5,50 --repeats 1 --seconds 2 --out "$tmp/out" --provider containers \
-  --tcp-parallel 3
+  --tcp-parallel 3 --sct-variants "sci/lanes=3/win=96/ack=16" --receiver-env "SCT_CONN_WINDOW_MB=96"
 python3 - "$tmp/out/results.csv" <<'PY'
 import csv, sys
 rows = list(csv.DictReader(open(sys.argv[1])))
 bad = [r for r in rows if r["error"] and r["tool"] != "tcp-bbr-1"]  # BBR depends on the host kernel
-# 2 sizes x (4 file tools + TCP and TLS over 3 connections) + 3 TCP memory tests
-assert len(rows) == 15 and not bad, (len(rows), bad)
+# 2 sizes x (4 file tools + TCP and TLS over 3 connections + 1 sct variant) + 3 TCP memory tests
+assert len(rows) == 17 and not bad, (len(rows), bad)
 files = [r for r in rows if r["size_mb"] != "0"]
 assert all(r["cpu_sender_cores"] and r["cpu_receiver_cores"] for r in files), "CPU not recorded"
 assert all(r["sct_sent_packets"] for r in files if r["tool"] == "sct"), "sct counters missing"
