@@ -10,6 +10,9 @@
 # Env: FROM (fra), TO (jnb, comma separated), SIZES (100,1000 MB), REPEATS (3), TTL_HOURS (3),
 #   SCT_VARIANTS (extra sct congestion controllers, e.g. "bbr cubic sci/cwnd=1.0"),
 #   NETEM (tc netem spec on the sender during all transfers, e.g. "loss 1%"),
+#   NETEM_SET (several netem conditions, ';' separated, each a full pass over all receivers on
+#      the same servers, e.g. "none;loss 0.1%;loss 1%"; "none" = no netem; overrides NETEM),
+#   TCP_PARALLEL (also send each file over N TCP and N TLS connections, e.g. 8 or 4,8),
 #   UDP_LADDER (UDP rates in Mbit/s for a loss ladder, e.g. 300,500,700,900),
 #   PROBE_ONLY (1 = path probes and TCP in memory only, no file transfers),
 #   SENDER_QDISC (tc qdisc on the sender for all transfers, e.g. fq),
@@ -113,15 +116,23 @@ failed=0
 skip_args=()
 [ "${SKIP_FAILING:-1}" = 1 ] && skip_args=(--skip-failing)
 n="$(field 'len(s)')"
-for i in $(seq 1 $((n - 1))); do
-  region="$(field "s[$i]['region']")"
-  python3 infra/bench/bench.py --key "$work/key" "${source_args[@]}" \
-    --sender "root@$(field "s[0]['ip']")" --receiver "root@$(field "s[$i]['ip']")" \
-    --sizes "$SIZES" --repeats "$REPEATS" --out "$out/$FROM-$region" \
-    --sct-variants "${SCT_VARIANTS:-}" --netem "${NETEM:-}" --udp-ladder "${UDP_LADDER:-}" \
-    ${PROBE_ONLY:+--probe-only} ${RECEIVER_RPS:+--receiver-rps} --sender-qdisc "${SENDER_QDISC:-}" \
-    "${skip_args[@]}" \
-    --provider "Vultr $(field "s[0]['plan']")" \
-    --sender-location "$(field "s[0]['city']")" --receiver-location "$(field "s[$i]['city']")" || failed=1
+IFS=';' read -r -a conditions <<< "${NETEM_SET:-${NETEM:-none}}"
+for cond in "${conditions[@]}"; do
+  cond="$(echo "$cond" | xargs)"
+  netem="$cond"; [ "$cond" = none ] && netem=""
+  tag=""; [ -n "$netem" ] && tag="-$(echo "$netem" | tr -c 'A-Za-z0-9.' '_' | sed 's/_*$//')"
+  for i in $(seq 1 $((n - 1))); do
+    region="$(field "s[$i]['region']")"
+    echo "== condition: ${cond} -> $region"
+    python3 infra/bench/bench.py --key "$work/key" "${source_args[@]}" \
+      --sender "root@$(field "s[0]['ip']")" --receiver "root@$(field "s[$i]['ip']")" \
+      --sizes "$SIZES" --repeats "$REPEATS" --out "$out/$FROM-$region$tag" \
+      --sct-variants "${SCT_VARIANTS:-}" --netem "$netem" --udp-ladder "${UDP_LADDER:-}" \
+      --tcp-parallel "${TCP_PARALLEL:-}" \
+      ${PROBE_ONLY:+--probe-only} ${RECEIVER_RPS:+--receiver-rps} --sender-qdisc "${SENDER_QDISC:-}" \
+      "${skip_args[@]}" \
+      --provider "Vultr $(field "s[0]['plan']")" \
+      --sender-location "$(field "s[0]['city']")" --receiver-location "$(field "s[$i]['city']")" || failed=1
+  done
 done
 exit "$failed"

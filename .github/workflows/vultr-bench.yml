@@ -42,6 +42,15 @@ on:
       plans:
         description: "Vultr plans in order of preference for all servers, comma separated (empty = default, vc2-2c-4gb first)"
         default: ""
+      netem_set:
+        description: "Several netem conditions, ';' separated, each a full pass on the same servers, e.g. none;loss 0.1%;loss 1%"
+        default: ""
+      tcp_parallel:
+        description: "Also send each file over N TCP and N TLS connections (fair comparison for sct lanes), e.g. 8"
+        default: ""
+      ttl_hours:
+        description: "Server lifetime before the janitor deletes them (empty = automatic: 3, or 5 with variants)"
+        default: ""
       metal:
         description: "Bare metal servers (no hypervisor); plans must be bare metal plans, e.g. vbm-4c-32gb"
         type: boolean
@@ -81,7 +90,7 @@ jobs:
   bench:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 355
     env:
       VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
       RUN_TAG: run-gh${{ github.run_id }}-${{ github.run_attempt }}
@@ -101,6 +110,9 @@ jobs:
       IN_PLANS: ${{ inputs.plans }}
       IN_RECEIVER_RPS: ${{ inputs.receiver_rps && '1' || '' }}
       IN_METAL: ${{ inputs.metal && '1' || '' }}
+      IN_NETEM_SET: ${{ inputs.netem_set }}
+      IN_TCP_PARALLEL: ${{ inputs.tcp_parallel }}
+      IN_TTL_HOURS: ${{ inputs.ttl_hours }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -121,10 +133,12 @@ jobs:
             MODE="$IN_MODE" FROM="$IN_FROM" TO="$IN_TO" SIZES="$IN_SIZES" REPEATS="$IN_REPEATS" MAX_USD="$IN_MAX_USD"
             SCT_VARIANTS="$IN_SCT_VARIANTS" NETEM="$IN_NETEM" UDP_LADDER="$IN_UDP_LADDER" PROBE_ONLY="$IN_PROBE_ONLY"
             SENDER_QDISC="$IN_SENDER_QDISC" PLANS="$IN_PLANS" RECEIVER_RPS="$IN_RECEIVER_RPS" METAL="$IN_METAL"
+            NETEM_SET="$IN_NETEM_SET" TCP_PARALLEL="$IN_TCP_PARALLEL"
           fi
           [ "$MODE" = campaign ] && TTL_HOURS=5
           # Runs with extra sct variants took over 3 h; the janitor must not delete the servers mid-run.
-          [ "$MODE" = wan ] && [ -n "${SCT_VARIANTS:-}" ] && TTL_HOURS=5
+          [ "$MODE" = wan ] && [ -n "${SCT_VARIANTS:-}${NETEM_SET:-}" ] && TTL_HOURS=5
+          [ -n "${IN_TTL_HOURS:-}" ] && TTL_HOURS="$IN_TTL_HOURS"
           if [ "$MODE" = dry-run ]; then
             MODE=wan bash infra/vultr/run.sh --dry-run | tee -a "$GITHUB_STEP_SUMMARY"
           else
