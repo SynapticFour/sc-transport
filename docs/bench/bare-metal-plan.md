@@ -101,3 +101,27 @@ That is 3 paths × 3 conditions × 20 tools × 2 sizes = 360 cells (× 3 repeats
 
 At ~$0.55/h for two bare metal servers (more with a second receiver), the four stages cost roughly
 $3–5 plus traffic. Stage A decides which sct variant goes into B–D.
+
+## Rehearsal (22 December 2026, VMs)
+
+Run 51019371968: three `vc2` VMs (fra → ewr, sgp), 50 MB, one repeat, `netem_set "none;loss 1%"`,
+`tcp_parallel 8`, UDP ladder 300/700, `receiver_env SCT_CONN_WINDOW_MB=512` and the ten sct variants
+of the catalogue. Three of four passes ran every tool (sct variants, TCP/TLS ×1 and ×8, rsync, TCP
+memory tests, UDP ladder, receiver disk probe) and wrote complete results. The fourth pass lost its
+SSH connection while copying the binary (`scp: Connection closed`); `scp` had no retry, unlike
+remote commands. Fixed: scp retries 4×, errors without addresses. Cost: a few cents.
+
+50 MB numbers are dominated by startup and are not results; they only show the scripts work.
+
+## Dispatch inputs per stage
+
+Common: `mode=wan`, `metal=true`, `plans=vbm-6c-32gb` (check the dry run first), `from=fra`,
+`repeats=3`, `tcp_parallel=8`, `max_usd` = estimate + 20 %.
+
+| Stage | to | sizes | netem_set | sct_variants | other |
+|---|---|---|---|---|---|
+| A | ewr | 1000,10000 | none | `sci/lanes=1 sci/lanes=2 sci/lanes=4 sci/lanes=8 sci/lanes=16 sci/lanes=32 bbr/lanes=8 cubic/lanes=8 sci/lanes=8/ack=16 sci/lanes=8/ack=32 sci/lanes=8/nogso sci/lanes=8/par=64 sci/lanes=8/chunk=16` | `udp_ladder=1000,2000,3000,5000` (each step with 1 and 4 flows), `receiver_rps=true` once as a separate pass if CPU is the limit |
+| B | sgp,syd | 10000 | none | lanes 1/8/16 + best of A + `sci/lanes=1/win=512` | `receiver_env=SCT_CONN_WINDOW_MB=512` |
+| C | ewr | 1000,10000 | `loss 0.1%;loss 1%` | as B | |
+| D | syd | 10000 | `loss 1%` | as B | `receiver_env=SCT_CONN_WINDOW_MB=512` |
+
