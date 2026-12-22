@@ -21,13 +21,14 @@ for c in a b; do docker run -d --name "sct-bench-$c" sct-bench-selftest >/dev/nu
 ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "sct-bench-$1"; }
 
 python3 infra/bench/bench.py --sender "root@$(ip a)" --receiver "root@$(ip b)" --key "$tmp/key" \
-  --binary "$sct" --sizes 5,50 --repeats 1 --seconds 2 --out "$tmp/out" --provider containers
+  --binary "$sct" --sizes 5,50 --repeats 1 --seconds 2 --out "$tmp/out" --provider containers \
+  --tcp-parallel 3
 python3 - "$tmp/out/results.csv" <<'PY'
 import csv, sys
 rows = list(csv.DictReader(open(sys.argv[1])))
 bad = [r for r in rows if r["error"] and r["tool"] != "tcp-bbr-1"]  # BBR depends on the host kernel
-# 2 sizes x 4 file tools + 3 TCP memory tests
-assert len(rows) == 11 and not bad, (len(rows), bad)
+# 2 sizes x (4 file tools + TCP and TLS over 3 connections) + 3 TCP memory tests
+assert len(rows) == 15 and not bad, (len(rows), bad)
 files = [r for r in rows if r["size_mb"] != "0"]
 assert all(r["cpu_sender_cores"] and r["cpu_receiver_cores"] for r in files), "CPU not recorded"
 assert all(r["sct_sent_packets"] for r in files if r["tool"] == "sct"), "sct counters missing"

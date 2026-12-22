@@ -112,7 +112,18 @@ KIND = {
 def kind(tool):
     if tool in SCT_VARIANTS:
         return f"file, encrypted (QUIC/TLS 1.3), {SCT_VARIANTS[tool]}"
+    if parallel_file_tool(tool):
+        base, n = parallel_file_tool(tool)
+        return f"{KIND[base]}, {n} connections"
     return KIND[tool]
+
+
+def parallel_file_tool(tool):
+    """'tls-file-x8' -> ('tls-file', 8): one file over N TCP connections, one byte range each."""
+    for base in ("tcp-file", "tls-file"):
+        if tool.startswith(base + "-x") and tool[len(base) + 2:].isdigit():
+            return base, int(tool[len(base) + 2:])
+    return None
 
 
 def log(msg):
@@ -370,12 +381,63 @@ def start_file_listener(receiver, tool, name, timeout):
     )
 
 
+def ranges(size, n):
+    """n contiguous (offset, length) byte ranges covering size, 4 MiB aligned."""
+    step = -(-size // n)
+    step = -(-step // (4 << 20)) * (4 << 20)
+    return [(o, min(step, size - o)) for o in range(0, size, step)]
+
+
+def start_parallel_listeners(receiver, base, name, size, n, timeout):
+    """One socat listener per range; each writes its bytes at the range's offset."""
+    script = [f"cd ~/{DIR}; pkill -f '[s]ocat .*LISTEN:94' || true",
+              f"rm -f in/{name}; truncate -s {size} in/{name}"]
+    for i, (off, _) in enumerate(ranges(size, n)):
+        port = FILE_PORT + 1 + i
+        addr = f"TCP-LISTEN:{port},reuseaddr"
+        if base == "tls-file":
+            addr = f"OPENSSL-LISTEN:{port},reuseaddr,cert=tls.pem,verify=0"
+        script.append(
+            f"nohup socat -b 262144 -t {timeout} -T {timeout} {addr} "
+            f"SYSTEM:'dd of=in/{name} bs=4M oflag=seek_bytes seek={off} conv=notrunc status=none' "
+            f">socat{i}.log 2>&1 </dev/null &")
+    ports = " ".join(f"{FILE_PORT + 1 + i:04X}" for i in range(len(ranges(size, n))))
+    script.append(
+        f"for _ in $(seq 80); do ok=1; for p in {ports}; do {{ cat /proc/net/tcp; cat /proc/net/tcp6 2>/dev/null || true; }} | "
+        "awk -v p=\":$p$\" '$2 ~ p && $4 == \"0A\" {f=1} END {exit !f}' || ok=0; done; "
+        "[ $ok = 1 ] && exit 0; sleep 0.1; done; cat socat*.log >&2; exit 1")
+    receiver.run("\n".join(script))
+
+
+def parallel_send_script(sender, receiver, base, name, size, n, timeout):
+    """Writes par_send.sh on the sender: one socat per range, all at once, fails if any fails."""
+    lines = ["pids=()"]
+    for i, (off, length) in enumerate(ranges(size, n)):
+        port = FILE_PORT + 1 + i
+        peer = f"TCP:{receiver.addr}:{port}"
+        if base == "tls-file":
+            peer = f"OPENSSL:{receiver.addr}:{port},verify=0"
+        lines.append(
+            f"socat -b 262144 -t {timeout} "
+            f"SYSTEM:'dd if={name} bs=4M iflag=skip_bytes iflag=count_bytes skip={off} count={length} status=none'!!STDOUT "
+            f"{peer} & pids+=($!)")
+    lines.append('rc=0; for p in "${pids[@]}"; do wait "$p" || rc=1; done; exit $rc')
+    body = "\n".join(lines)
+    sender.run(f"cd ~/{DIR}; cat > par_send.sh <<'PAREOF'\n{body}\nPAREOF")
+
+
 def transfer(tool, sender, receiver, name, size_mb, digest, timeout, extra):
     """Moves one file and returns its goodput in Mbit/s; fills `extra` with CPU and sct counters."""
     if tool.startswith("sct"):
         cmd = f"./sct send {name} sct://{receiver.addr}:{SCT_PORT} --compression none --json"
         if tool in SCT_VARIANTS:
             cmd = f"env {SCT_VARIANTS[tool]} {cmd}"  # timed() runs it under timeout(1)
+    elif parallel_file_tool(tool):
+        base, n = parallel_file_tool(tool)
+        size = int(sender.run(f"cd ~/{DIR}; stat -c %s {name}"))
+        start_parallel_listeners(receiver, base, name, size, n, timeout)
+        parallel_send_script(sender, receiver, base, name, size, n, timeout)
+        cmd = "bash par_send.sh"
     elif tool in ("tcp-file", "tls-file"):
         start_file_listener(receiver, tool, name, timeout)
         peer = f"TCP:{receiver.addr}:{FILE_PORT}"
@@ -667,6 +729,8 @@ def main():
     p.add_argument("--timeout", type=int, default=900, help="seconds per transfer")
     p.add_argument("--udp-ladder", default="",
                    help="UDP steps for a 10 s loss ladder, RATE[/bBURST][/lBYTES], e.g. 300,500,400/b32,400/l600 (default: none)")
+    p.add_argument("--tcp-parallel", default="",
+                   help="also send each file over N TCP and N TLS connections, e.g. 8 or 4,8")
     p.add_argument("--receiver-rps", action="store_true",
                    help="enable Receive Packet Steering over all CPUs on the receiver's NIC")
     p.add_argument("--sender-qdisc", default="",
@@ -687,9 +751,16 @@ def main():
     args = p.parse_args()
     args.sizes = [int(s) for s in args.sizes.split(",")]
     args.udp_ladder = [parse_ladder_step(st) for st in args.udp_ladder.replace(" ", "").split(",") if st]
+    args.tcp_parallel = sorted({int(n) for n in args.tcp_parallel.replace(" ", "").split(",") if n})
+    if any(not 2 <= n <= 64 for n in args.tcp_parallel):
+        sys.exit("--tcp-parallel: 2-64 connections")
     SCT_VARIANTS.update(parse_variants(args.sct_variants))
     FILE_TOOLS[1:1] = list(SCT_VARIANTS)
-    TOOLS[1:1] = list(SCT_VARIANTS)
+    # Fair comparison for multi-lane sct: the same file over N TCP (and TLS) connections.
+    for n in args.tcp_parallel:
+        FILE_TOOLS[FILE_TOOLS.index("tcp-file") + 1:FILE_TOOLS.index("tcp-file") + 1] = [f"tcp-file-x{n}"]
+        FILE_TOOLS[FILE_TOOLS.index("tls-file") + 1:FILE_TOOLS.index("tls-file") + 1] = [f"tls-file-x{n}"]
+    TOOLS[:] = FILE_TOOLS + [t for t in TOOLS if t not in FILE_TOOLS and not t.startswith("sct")]
     out = args.out or f"wan-results/{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
     os.makedirs(out, exist_ok=True)
 
