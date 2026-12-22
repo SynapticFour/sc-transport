@@ -419,7 +419,7 @@ def parallel_send_script(sender, receiver, base, name, size, n, timeout):
             peer = f"OPENSSL:{receiver.addr}:{port},verify=0"
         lines.append(
             f"socat -b 262144 -t {timeout} "
-            f"SYSTEM:'dd if={name} bs=4M iflag=skip_bytes,count_bytes skip={off} count={length} status=none'!!STDOUT "
+            f"SYSTEM:'dd if={name} bs=4M iflag=skip_bytes iflag=count_bytes skip={off} count={length} status=none'!!STDOUT "
             f"{peer} & pids+=($!)")
     lines.append('rc=0; for p in "${pids[@]}"; do wait "$p" || rc=1; done; exit $rc')
     body = "\n".join(lines)
