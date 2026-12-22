@@ -1,0 +1,66 @@
+{
+  "date_utc": "2026-12-22 09:26 UTC",
+  "commit": "a1e8fb280a6042a24e341a86ed547a2b4e7b7179",
+  "provider": "Vultr vc2-2c-4gb",
+  "sender": {
+    "kernel": "6.8.0-155-generic",
+    "cpus": "2",
+    "ram_mb": "3910",
+    "cpu_model": "Intel Xeon Processor (Skylake, IBRS)"
+  },
+  "receiver": {
+    "kernel": "6.8.0-155-generic",
+    "cpus": "2",
+    "ram_mb": "3910",
+    "cpu_model": "Intel Xeon Processor (Skylake, IBRS)"
+  },
+  "sender_location": "Frankfurt, DE",
+  "receiver_location": "Singapore, SG",
+  "sizes_mb": [
+    50
+  ],
+  "repeats": 1,
+  "path": {
+    "ping_avg_ms": null,
+    "udp_offered_mbit_s": 300,
+    "udp_loss_percent": 2.02,
+    "udp_ladder": [
+      {
+        "offered_mbit_s": 300,
+        "flows": 1,
+        "datagram_bytes": 1400,
+        "burst": 1,
+        "sent_mbit_s": 300.0,
+        "loss_percent": 3.12,
+        "received_mbit_s": 290.6,
+        "jitter_ms": 0.017,
+        "kpps_sent": 26.8
+      },
+      {
+        "offered_mbit_s": 700,
+        "flows": 1,
+        "datagram_bytes": 1400,
+        "burst": 1,
+        "sent_mbit_s": 686.4,
+        "loss_percent": 19.88,
+        "received_mbit_s": 549.9,
+        "jitter_ms": 0.012,
+        "kpps_sent": 61.3
+      },
+      {
+        "offered_mbit_s": 700,
+        "flows": 4,
+        "datagram_bytes": 1400,
+        "burst": 1,
+        "sent_mbit_s": 699.6,
+        "loss_percent": 2.05,
+        "received_mbit_s": 685.3,
+        "jitter_ms": 0.136,
+        "kpps_sent": 62.5
+      }
+    ],
+    "sender_offloads": "tcp-segmentation-offload: on;generic-receive-offload: on;tx-udp-segmentation: off [fixed];rx-gro-list: off;rx-udp-gro-forwarding: off;"
+  },
+  "receiver_disk_write": "2097152000 bytes (2.1 GB, 2.0 GiB) copied, 5.72457 s, 366 MB/s",
+  "receiver_rx_queues": "2"
+}
