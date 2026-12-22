@@ -26,6 +26,7 @@ import json
 import os
 import shlex
 import statistics
+import re
 import subprocess
 import sys
 import tempfile

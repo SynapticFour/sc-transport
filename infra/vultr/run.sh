@@ -12,6 +12,7 @@
 #   NETEM (tc netem spec on the sender during all transfers, e.g. "loss 1%"),
 #   NETEM_SET (several netem conditions, ';' separated, each a full pass over all receivers on
 #      the same servers, e.g. "none;loss 0.1%;loss 1%"; "none" = no netem; overrides NETEM),
+#   RECEIVER_ENV (environment for sct recv, e.g. SCT_CONN_WINDOW_MB=256),
 #   TCP_PARALLEL (also send each file over N TCP and N TLS connections, e.g. 8 or 4,8),
 #   UDP_LADDER (UDP rates in Mbit/s for a loss ladder, e.g. 300,500,700,900),
 #   PROBE_ONLY (1 = path probes and TCP in memory only, no file transfers),
@@ -129,6 +130,7 @@ for cond in "${conditions[@]}"; do
       --sizes "$SIZES" --repeats "$REPEATS" --out "$out/$FROM-$region$tag" \
       --sct-variants "${SCT_VARIANTS:-}" --netem "$netem" --udp-ladder "${UDP_LADDER:-}" \
       --tcp-parallel "${TCP_PARALLEL:-}" \
+      --receiver-env "${RECEIVER_ENV:-}" \
       ${PROBE_ONLY:+--probe-only} ${RECEIVER_RPS:+--receiver-rps} --sender-qdisc "${SENDER_QDISC:-}" \
       "${skip_args[@]}" \
       --provider "Vultr $(field "s[0]['plan']")" \
