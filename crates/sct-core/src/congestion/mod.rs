@@ -21,6 +21,11 @@ pub struct SciBbrConfig {
     pub loss_beta: f64,
     /// Rounds without excess loss raise the bound by this share.
     pub loss_probe_up: f64,
+    /// Smallest window in packets. 2 by default. With the ACK frequency extension the peer
+    /// acknowledges only every N packets (or after its ACK delay), so a window below ~2N
+    /// packets waits for the delay timer each round and BBR's rate sample then keeps the
+    /// window small: a self-sustaining stall. `SCT_ACK_FREQ=N` raises this to 2N + 2.
+    pub min_window_packets: u64,
 }
 
 impl Default for SciBbrConfig {
@@ -37,6 +42,7 @@ impl Default for SciBbrConfig {
             loss_threshold: 0.0,
             loss_beta: 0.7,
             loss_probe_up: 0.02,
+            min_window_packets: 2,
         }
     }
 }
@@ -335,7 +341,8 @@ impl Controller for ScientificBbrController {
     }
 
     fn window(&self) -> u64 {
-        self.cwnd.max(self.mtu * 2)
+        self.cwnd
+            .max(self.mtu * self.config.min_window_packets.max(2))
     }
 
     fn metrics(&self) -> ControllerMetrics {
@@ -525,6 +532,21 @@ mod tests {
             c.window(),
             before
         );
+    }
+
+    #[test]
+    fn min_window_packets_is_a_floor() {
+        let cfg = Arc::new(SciBbrConfig {
+            min_window_packets: 34,
+            ..SciBbrConfig::default()
+        });
+        let mut c = ScientificBbrController::new(cfg, Instant::now(), 1200);
+        c.cwnd = 1200 * 4;
+        assert_eq!(c.window(), 1200 * 34);
+        let mut d =
+            ScientificBbrController::new(Arc::new(SciBbrConfig::default()), Instant::now(), 1200);
+        d.cwnd = 1200;
+        assert_eq!(d.window(), 1200 * 2);
     }
 
     #[test]

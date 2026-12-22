@@ -59,6 +59,7 @@ pub enum TransportError {
     Io(String),
 }
 
+#[derive(Clone)]
 pub struct SctEndpoint {
     endpoint: Endpoint,
 }
@@ -202,6 +203,12 @@ impl SctEndpoint {
         Ok(SctConnection { connection })
     }
 
+    /// Next incoming connection attempt, before its handshake; complete it with
+    /// [`complete_incoming`], e.g. several at once.
+    pub async fn accept_incoming(&self) -> Option<quinn::Incoming> {
+        self.endpoint.accept().await
+    }
+
     pub async fn accept(&self) -> Option<Result<SctConnection>> {
         let incoming = self.endpoint.accept().await?;
         match incoming.await {
@@ -209,6 +216,14 @@ impl SctEndpoint {
             Err(e) => Some(Err(anyhow::Error::new(TransportError::Quic(e.to_string())))),
         }
     }
+}
+
+/// Finishes the handshake of a connection from [`SctEndpoint::accept_incoming`].
+pub async fn complete_incoming(incoming: quinn::Incoming) -> Result<SctConnection> {
+    let connection = incoming
+        .await
+        .map_err(|e| anyhow::Error::new(TransportError::Quic(e.to_string())))?;
+    Ok(SctConnection { connection })
 }
 
 fn suggested_socket_buffer_bytes(config: &TransportConfig) -> u64 {
@@ -254,7 +269,18 @@ fn congestion_factory_from_env() -> Arc<dyn quinn::congestion::ControllerFactory
     // Loss-aware upper bound (off by default): e.g. SCT_CC_LOSS_THRESH=0.02.
     gain("SCT_CC_LOSS_THRESH", &mut cfg.loss_threshold);
     gain("SCT_CC_LOSS_BETA", &mut cfg.loss_beta);
+    if let Some(n) = ack_freq_from_env() {
+        cfg.min_window_packets = 2 * u64::from(n) + 2;
+    }
     Arc::new(cfg)
+}
+
+/// `SCT_ACK_FREQ=N`: ask the peer to acknowledge every N ack-eliciting packets (>= 1).
+fn ack_freq_from_env() -> Option<u32> {
+    std::env::var("SCT_ACK_FREQ")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&n| n >= 1)
 }
 
 fn apply_sparq_quinn_transport(
@@ -271,13 +297,11 @@ fn apply_sparq_quinn_transport(
     }
     // Fewer ACKs (QUIC ACK frequency extension): SCT_ACK_FREQ=N asks the peer to acknowledge
     // every N ack-eliciting packets instead of every 2. Off by default. Loopback, 300 MB:
-    // 975 Mbit/s without, 1447-2234 with N=8, 1891 with N=12; N>=16 stalled the end of the
-    // transfer in local tests (not yet understood), so keep N <= 12.
-    if let Some(n) = std::env::var("SCT_ACK_FREQ")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .filter(|&n| n >= 1)
-    {
+    // 975 Mbit/s without, 1447-2234 with N=8, 1891 with N=12. N>=16 used to stall: the window
+    // fell to 4 packets, the peer then acked only on its delay timer (~25 ms), and BBR's rate
+    // samples kept the window there. The window floor of 2N + 2 packets (see
+    // `SciBbrConfig::min_window_packets`) breaks that loop.
+    if let Some(n) = ack_freq_from_env() {
         let mut ack = quinn::AckFrequencyConfig::default();
         ack.ack_eliciting_threshold(n.into());
         if let Some(ms) = std::env::var("SCT_ACK_DELAY_MS")
@@ -298,9 +322,19 @@ fn apply_sparq_quinn_transport(
     ));
     // quinn's defaults (1.25 MB per stream, 10 MB in flight) cap a transfer at 10 MB per round
     // trip. This allows 1 Gbit/s at 500 ms RTT.
-    transport.stream_receive_window(STREAM_WINDOW_BYTES.into());
-    transport.receive_window(CONNECTION_WINDOW_BYTES.into());
-    transport.send_window(CONNECTION_WINDOW_BYTES.into());
+    // Flow-control windows; SCT_STREAM_WINDOW_MB / SCT_CONN_WINDOW_MB override them for
+    // experiments (one lane needs window >= rate x RTT: 64 MiB is ~1.8 Gbit/s at 280 ms).
+    let mb = |name: &str, default: u32| -> u32 {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&m| (1..=2048).contains(&m))
+            .map_or(default, |m| m.saturating_mul(1024 * 1024))
+    };
+    let conn_window = mb("SCT_CONN_WINDOW_MB", CONNECTION_WINDOW_BYTES);
+    transport.stream_receive_window(mb("SCT_STREAM_WINDOW_MB", STREAM_WINDOW_BYTES).into());
+    transport.receive_window(conn_window.into());
+    transport.send_window(u64::from(conn_window));
     // RFC 9221 datagrams: speculative FEC/NACK copies. Not FASP; IETF QUIC only.
     transport.datagram_receive_buffer_size(Some(1 << 20));
     transport.datagram_send_buffer_size(1 << 20);

@@ -82,6 +82,15 @@ def parse_variants(spec):
                 env.append(f"SCT_ACK_FREQ={n}")
                 name += f"-ack{n}"
                 continue
+            if g.startswith(("win=", "swin=")):
+                # Sender-side flow-control windows in MiB (SCT_CONN_WINDOW_MB / SCT_STREAM_WINDOW_MB).
+                key, _, val = g.partition("=")
+                n = int(val)
+                if not 1 <= n <= 2048:
+                    raise SystemExit(f"--sct-variants: {g!r} out of range")
+                env.append(f"{'SCT_CONN_WINDOW_MB' if key == 'win' else 'SCT_STREAM_WINDOW_MB'}={n}")
+                name += f"-{key}{n}"
+                continue
             if g == "coupled":
                 # One loss-aware window bound shared by all lanes (SCT_CC_COUPLED=1; needs loss=).
                 env.append("SCT_CC_COUPLED=1")
@@ -248,10 +257,14 @@ def iperf(sender, receiver, extra):
     return data["end"]
 
 
+RECEIVER_ENV = ""  # --receiver-env: environment for `sct recv` (e.g. SCT_CONN_WINDOW_MB=256)
+
+
 def start_receiver(receiver):
+    env = f"env {RECEIVER_ENV} " if RECEIVER_ENV else ""
     receiver.run(
         f"cd ~/{DIR}; pkill -f '[s]ct-bench/sct recv' || true; pkill -f '[i]perf3 -s -p {IPERF_PORT}' || true; sleep 0.3\n"
-        f"nohup ~/{DIR}/sct recv --port {SCT_PORT} --output-dir in --daemon >recv.log 2>&1 </dev/null &\n"
+        f"nohup {env}~/{DIR}/sct recv --port {SCT_PORT} --output-dir in --daemon >recv.log 2>&1 </dev/null &\n"
         f"nohup iperf3 -s -p {IPERF_PORT} >iperf.log 2>&1 </dev/null &\n"
         "[ -f tls.pem ] || { openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes "
         "-subj /CN=sct-bench -days 2 -keyout tls.key -out tls.crt 2>/dev/null && cat tls.key tls.crt > tls.pem; }\n"
@@ -729,6 +742,8 @@ def main():
     p.add_argument("--timeout", type=int, default=900, help="seconds per transfer")
     p.add_argument("--udp-ladder", default="",
                    help="UDP steps for a 10 s loss ladder, RATE[/bBURST][/lBYTES], e.g. 300,500,400/b32,400/l600 (default: none)")
+    p.add_argument("--receiver-env", default="",
+                   help="environment for sct recv, e.g. 'SCT_CONN_WINDOW_MB=256 SCT_STREAM_WINDOW_MB=32'")
     p.add_argument("--tcp-parallel", default="",
                    help="also send each file over N TCP and N TLS connections, e.g. 8 or 4,8")
     p.add_argument("--receiver-rps", action="store_true",
@@ -754,6 +769,10 @@ def main():
     args.tcp_parallel = sorted({int(n) for n in args.tcp_parallel.replace(" ", "").split(",") if n})
     if any(not 2 <= n <= 64 for n in args.tcp_parallel):
         sys.exit("--tcp-parallel: 2-64 connections")
+    global RECEIVER_ENV
+    if any(not re.fullmatch(r"SCT_[A-Z0-9_]+=[A-Za-z0-9._-]+", kv) for kv in args.receiver_env.split()):
+        sys.exit("--receiver-env: space separated SCT_NAME=value")
+    RECEIVER_ENV = args.receiver_env
     SCT_VARIANTS.update(parse_variants(args.sct_variants))
     FILE_TOOLS[1:1] = list(SCT_VARIANTS)
     # Fair comparison for multi-lane sct: the same file over N TCP (and TLS) connections.

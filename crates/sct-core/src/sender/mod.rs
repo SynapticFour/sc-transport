@@ -189,21 +189,34 @@ impl FileSender {
         }
         let skip: HashSet<u64> = ack.received_chunks.iter().copied().collect();
         // Introduce each extra lane; the streams stay open until the transfer ends.
-        // Connect each lane and introduce it before the next: the receiver accepts them in turn.
+        // Connect all lanes at once; each introduces itself with a LaneHello.
         let mut lane_ctrl = Vec::with_capacity(self.lane_endpoints.len());
         if let Some((addr, name)) = &self.lane_target {
-            let mut connected = Vec::with_capacity(self.lane_endpoints.len());
+            let mut tasks = JoinSet::new();
             for (i, ep) in self.lane_endpoints.iter().enumerate() {
-                let lane = ep.connect(*addr, name).await?;
-                let (mut send, recv) = lane.open_control_stream().await?;
-                write_framed(
-                    &mut send,
-                    &LaneHello {
-                        transfer_id: manifest.transfer_id,
-                        lane: (i + 1) as u32,
-                    },
-                )
-                .await?;
+                let (ep, addr, name) = (ep.clone(), *addr, name.clone());
+                let transfer_id = manifest.transfer_id;
+                tasks.spawn(async move {
+                    let lane = ep.connect(addr, &name).await?;
+                    let (mut send, recv) = lane.open_control_stream().await?;
+                    write_framed(
+                        &mut send,
+                        &LaneHello {
+                            transfer_id,
+                            lane: (i + 1) as u32,
+                        },
+                    )
+                    .await?;
+                    anyhow::Ok((i, lane, send, recv))
+                });
+            }
+            let mut joined = Vec::with_capacity(self.lane_endpoints.len());
+            while let Some(r) = tasks.join_next().await {
+                joined.push(r??);
+            }
+            joined.sort_by_key(|j| j.0);
+            let mut connected = Vec::with_capacity(joined.len());
+            for (_, lane, send, recv) in joined {
                 lane_ctrl.push((send, recv));
                 connected.push(lane);
             }
@@ -651,18 +664,17 @@ impl FileSender {
     }
 }
 
+/// Whole-file BLAKE3. Memory-maps the file and hashes it on all cores (BLAKE3's tree mode gives
+/// the same digest as a serial pass), so on a 10 Gbit/s host the pre- and post-transfer hashes
+/// do not cap throughput at one core's ~1-2 GB/s. Falls back to buffered reads where mmap fails.
 pub(crate) async fn hash_file_streaming(path: &Path) -> Result<[u8; 32]> {
-    let mut file = File::open(path).await?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0_u8; 1024 * 1024];
-    loop {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(*hasher.finalize().as_bytes())
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<[u8; 32]> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_mmap_rayon(&path)?;
+        Ok(*hasher.finalize().as_bytes())
+    })
+    .await?
 }
 
 /// Payload bytes handed to the paths but not yet written. The path queues are unbounded, so
