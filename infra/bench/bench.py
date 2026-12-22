@@ -179,11 +179,26 @@ class Host:
             return self.run(script, **kw)
         return self.run(f"sudo -n bash -c {shlex.quote('set -euo pipefail; ' + script)}", **kw)
 
+    def _scp(self, src, dst, attempts=4):
+        # A dropped SSH connection ("scp: Connection closed") ended a rehearsal run in the
+        # fourth pass on the same servers; retry like `run` does instead of losing the pass.
+        # Logs are public: no addresses in the messages.
+        def masked(text):
+            return re.sub(r"\d+\.\d+\.\d+\.\d+|[0-9a-fA-F:]{6,}:[0-9a-fA-F:]+", "<addr>", text.strip())
+        for attempt in range(attempts):
+            p = subprocess.run(["scp", "-q", *self.opts, src, dst], capture_output=True, text=True)
+            if p.returncode == 0:
+                return
+            if attempt < attempts - 1:
+                log(f"scp failed ({p.returncode}: {masked(p.stderr)[-200:]}), retrying")
+                time.sleep(10)
+        raise RuntimeError(f"scp failed ({p.returncode}): {masked(p.stderr)[-800:]}")
+
     def copy_to(self, local, remote):
-        subprocess.run(["scp", "-q", *self.opts, local, f"{self.target}:{remote}"], check=True)
+        self._scp(local, f"{self.target}:{remote}")
 
     def copy_from(self, remote, local):
-        subprocess.run(["scp", "-q", *self.opts, f"{self.target}:{remote}", local], check=True)
+        self._scp(f"{self.target}:{remote}", local)
 
     def wait_ssh(self, minutes=10):
         end = time.time() + minutes * 60
