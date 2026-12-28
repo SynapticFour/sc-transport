@@ -17,22 +17,27 @@ RUN chmod 700 /root/.ssh && chmod 600 /root/.ssh/authorized_keys
 CMD ["/usr/sbin/sshd", "-D"]
 DOCKER
 docker build --progress=plain -t sct-bench-selftest "$tmp"
-for c in a b; do docker run -d --name "sct-bench-$c" sct-bench-selftest >/dev/null; done
+# Privileged: the run below mounts its work directory as tmpfs (--tmpfs-gb), as on Google Cloud.
+for c in a b; do docker run -d --privileged --name "sct-bench-$c" sct-bench-selftest >/dev/null; done
 ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "sct-bench-$1"; }
 
 python3 infra/bench/bench.py --sender "root@$(ip a)" --receiver "root@$(ip b)" --key "$tmp/key" \
   --binary "$sct" --sizes 5,50 --repeats 1 --seconds 2 --out "$tmp/out" --provider containers \
-  --tcp-parallel 3 --sct-variants "sci/lanes=3/win=96/ack=16" --receiver-env "SCT_CONN_WINDOW_MB=96"
+  --tcp-parallel 3 --sct-variants "sci/lanes=3/win=96/ack=16 sci/mtu=8868" --receiver-env "SCT_CONN_WINDOW_MB=96" \
+  --sct-env "SCT_MAX_UDP_PAYLOAD=8868" --tmpfs-gb 1 \
+  --sender-data-addr "$(ip a)" --receiver-data-addr "$(ip b)"
 python3 - "$tmp/out/results.csv" <<'PY'
 import csv, sys
 rows = list(csv.DictReader(open(sys.argv[1])))
 bad = [r for r in rows if r["error"] and r["tool"] != "tcp-bbr-1"]  # BBR depends on the host kernel
-# 2 sizes x (4 file tools + TCP and TLS over 3 connections + 1 sct variant) + 3 TCP memory tests
-assert len(rows) == 17 and not bad, (len(rows), bad)
+# 2 sizes x (4 file tools + TCP and TLS over 3 connections + 2 sct variants) + 3 TCP memory tests
+assert len(rows) == 19 and not bad, (len(rows), bad)
 files = [r for r in rows if r["size_mb"] != "0"]
 assert all(r["cpu_sender_cores"] and r["cpu_receiver_cores"] for r in files), "CPU not recorded"
 assert all(r["sct_sent_packets"] for r in files if r["tool"] == "sct"), "sct counters missing"
 PY
+python3 -c 'import json, sys; e = json.load(open(sys.argv[1])); assert e["workdir"] == "tmpfs 1 GB", e["workdir"]' \
+  "$tmp/out/environment.json"
 if grep -rE "$(ip a)|$(ip b)" "$tmp/out"; then echo "results contain an address" >&2; exit 1; fi
 for c in a b; do
   if docker exec "sct-bench-$c" sh -c 'ls -d /root/sct-bench 2>/dev/null; grep -c sct-bench-temporary /root/.ssh/authorized_keys' | grep -v '^0$'; then
