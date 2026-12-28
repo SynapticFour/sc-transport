@@ -1,0 +1,178 @@
+name: Google Cloud benchmark
+
+# Creates VMs on a private Google Cloud network with jumbo frames (MTU 8896), measures sct against
+# rsync and TCP over Google's internal network, and ALWAYS deletes everything again.
+# Start: Actions -> Google Cloud benchmark -> Run workflow, or push a branch gcp-bench/<name> whose
+# infra/gcp/bench.env holds the settings. Results: run summary, artifact, branch bench-results.
+# Cost: every run is charged to gcp/ledger.csv on bench-results; a run that would take the total
+# above CAP_EUR is refused before anything is created. Setup: infra/gcp/README.md.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry-run creates nothing; probe = UDP ladder and TCP only (cheapest); wan = full comparison"
+        type: choice
+        default: dry-run
+        options: [dry-run, probe, wan]
+      from:
+        description: "Sender region"
+        default: europe-west3
+      to:
+        description: "Receiver regions, comma separated (us-east4, asia-southeast1, africa-south1, ...)"
+        default: us-east4
+      sizes:
+        description: "File sizes in MB"
+        default: "1000,4000"
+      repeats:
+        description: "Runs per test"
+        default: "2"
+      traffic_gb:
+        description: "GiB all VMs may send together; the VMs switch off above it"
+        default: "200"
+      sct_variants:
+        description: "sct variants (empty = sci/mtu=8868/win=256 and sci/mtu=8868/lanes=4/win=256)"
+        default: ""
+      udp_ladder:
+        description: "UDP ladder steps in Mbit/s (empty = 1000,3000,6000/l8000)"
+        default: ""
+  push:
+    branches: ["gcp-bench/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gcp-bench
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p sct-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sct-linux-amd64-gcp
+          path: target/release/sct
+          retention-days: 7
+
+  bench:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      id-token: write # Workload Identity Federation: no key stored anywhere
+    env:
+      GCP_PROJECT: ${{ vars.GCP_PROJECT }}
+      RUN_TAG: run-gh${{ github.run_id }}-${{ github.run_attempt }}
+      SCT_REF: ${{ github.sha }}
+      SCT_BINARY: bin/sct
+      OUT: wan-results/gcp-${{ github.run_id }}
+      IN_MODE: ${{ inputs.mode }}
+      IN_FROM: ${{ inputs.from }}
+      IN_TO: ${{ inputs.to }}
+      IN_SIZES: ${{ inputs.sizes }}
+      IN_REPEATS: ${{ inputs.repeats }}
+      IN_TRAFFIC_GB: ${{ inputs.traffic_gb }}
+      IN_SCT_VARIANTS: ${{ inputs.sct_variants }}
+      IN_UDP_LADDER: ${{ inputs.udp_ladder }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: sct-linux-amd64-gcp
+          path: bin
+      - name: Check setup
+        run: |
+          for v in GCP_PROJECT GCP_WIF_PROVIDER GCP_SERVICE_ACCOUNT; do
+            [ -n "$(eval echo "\${$v:-}")" ] || { echo "::error::Repository variable $v is missing, see infra/gcp/README.md"; exit 1; }
+          done
+        env:
+          GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+          GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Read the cost ledger
+        run: |
+          spent=0
+          if git fetch -q origin bench-results 2>/dev/null && git show FETCH_HEAD:gcp/ledger.csv > /tmp/ledger.csv 2>/dev/null; then
+            spent="$(python3 infra/gcp/ledger.py spent /tmp/ledger.csv)"
+          fi
+          echo "SPENT=$spent" >> "$GITHUB_ENV"
+          echo "Spent so far on Google Cloud benchmarks: $spent (cap in infra/gcp/bench.env)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Create VMs, measure, delete VMs
+        run: |
+          chmod +x bin/sct
+          set -a
+          . infra/gcp/bench.env
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            MODE="$IN_MODE" FROM="$IN_FROM" TO="$IN_TO" SIZES="$IN_SIZES" REPEATS="$IN_REPEATS" TRAFFIC_GB="$IN_TRAFFIC_GB"
+            SCT_VARIANTS="$IN_SCT_VARIANTS" UDP_LADDER="$IN_UDP_LADDER"
+          fi
+          [ -z "${SCT_VARIANTS:-}" ] && unset SCT_VARIANTS
+          [ -z "${UDP_LADDER:-}" ] && unset UDP_LADDER
+          case "$MODE" in
+            dry-run) bash infra/gcp/run.sh --dry-run | tee -a "$GITHUB_STEP_SUMMARY" ;;
+            probe) PROBE_ONLY=1 bash infra/gcp/run.sh ;;
+            wan) bash infra/gcp/run.sh ;;
+            *) echo "::error::MODE must be dry-run, probe or wan"; exit 2 ;;
+          esac
+      - name: Delete VMs if the step above was killed
+        if: always()
+        run: |
+          [ -n "$GCP_PROJECT" ] || exit 0
+          python3 infra/gcp/gcp.py down --run "$RUN_TAG"
+      - name: Summary
+        if: always()
+        run: |
+          find wan-results -name summary.md -exec cat {} + >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          find wan-results -name gcp-cost.json -exec cat {} + >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gcp-results-${{ github.run_id }}
+          path: wan-results/
+          if-no-files-found: ignore
+          retention-days: 90
+
+  publish:
+    needs: bench
+    # Also after a failed run: what it cost must reach the ledger.
+    if: always() && needs.bench.result != 'skipped'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        id: results
+        continue-on-error: true
+        with:
+          name: gcp-results-${{ github.run_id }}
+          path: /tmp/results
+      - name: Commit results and cost to the branch bench-results
+        if: steps.results.outcome == 'success'
+        run: |
+          cp infra/gcp/ledger.py /tmp/ledger.py
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git fetch -q origin bench-results; then
+            git checkout -q -B bench-results FETCH_HEAD
+          else
+            git checkout -q --orphan bench-results
+            git rm -rfq .
+            echo "Raw benchmark output. Unreviewed; curated reports are in docs/RESULTS on main." > README.md
+          fi
+          python3 /tmp/ledger.py append gcp/ledger.csv --run "run-gh$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --results /tmp/results
+          cp -r /tmp/results/. .
+          git add -A
+          git diff --cached --quiet && exit 0
+          git commit -q -m "gcp bench: run $GITHUB_RUN_ID at ${GITHUB_SHA:0:10}"
+          git push origin bench-results
