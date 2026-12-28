@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added (Google Cloud benchmark)
+
+- `infra/gcp` and the *Google Cloud benchmark* workflow: VMs on a private jumbo-frame network
+  (MTU 8896), sct against TCP, TLS and rsync from memory to memory. Total cost capped (default 50)
+  by a ledger, a traffic watchdog on each VM and Google's VM time limit.
+- `SCT_MAX_UDP_PAYLOAD=N` (both ends): sct may use UDP payloads up to N bytes where the path
+  carries them; default unchanged (1452).
+- `bench.py`: `--sender-data-addr`/`--receiver-data-addr` (test traffic over a private network),
+  `--sct-env`, `--tmpfs-gb`, sct variant `mtu=N`, interface MTU and jumbo check in the path facts.
+
 ### Security
 
 - `sct-core`: the receiver rejects manifest filenames that are not a plain file name. Before,

@@ -1,0 +1,31 @@
+name: Google Cloud janitor
+
+# Second safety net for infra/gcp: Google already deletes each benchmark VM when its run time is up
+# (--max-run-duration). This deletes VMs past their limit and networks left without VMs.
+# Only touches VMs labelled sct-bench=1 and networks named sct-bench-*.
+on:
+  schedule:
+    - cron: "41 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  janitor:
+    if: vars.GCP_PROJECT != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      GCP_PROJECT: ${{ vars.GCP_PROJECT }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - run: python3 infra/gcp/gcp.py janitor

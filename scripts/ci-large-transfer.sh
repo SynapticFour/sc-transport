@@ -18,8 +18,17 @@ sct, size, limit_s, limit_rss = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]
 
 
 def rss_mb(proc):
-    out = subprocess.run(["ps", "-o", "rss=", "-p", str(proc.pid)], capture_output=True, text=True)
-    return int(out.stdout.strip() or 0) // 1024
+    # Anonymous memory only (heap, buffers). Since the whole-file hash uses mmap (#97), total RSS
+    # also counts the file's page-cache pages while hashing: ~1 GB for a 1 GiB file, reclaimable,
+    # and caught or missed depending on when the 0.1 s sample lands.
+    try:
+        with open(f"/proc/{proc.pid}/status") as f:
+            for line in f:
+                if line.startswith("RssAnon:"):
+                    return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return 0
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -52,7 +61,7 @@ with tempfile.TemporaryDirectory() as tmp:
     elapsed = time.time() - start
     if send.returncode or recv.returncode or not filecmp.cmp(src, f"{out}/large.bin", shallow=False):
         sys.exit(f"FAIL: send={send.returncode} recv={recv.returncode} or content differs")
-    print(f"{size} MiB in {elapsed:.1f}s, {size * 8.388608 / elapsed:.0f} Mbit/s, peak RSS MB {peak}")
+    print(f"{size} MiB in {elapsed:.1f}s, {size * 8.388608 / elapsed:.0f} Mbit/s, peak anonymous RSS MB {peak}")
     if max(peak.values()) > limit_rss:
         sys.exit(f"FAIL: peak memory above {limit_rss} MB")
 PY

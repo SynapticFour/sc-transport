@@ -1,7 +1,7 @@
 name: Bench tools
 on:
   pull_request:
-    paths: ["infra/**", "crates/sct-cli/**", "crates/sct-core/**", ".github/workflows/*bench*.yml", ".github/workflows/vultr-janitor.yml"]
+    paths: ["infra/**", "crates/sct-cli/**", "crates/sct-core/**", ".github/workflows/*bench*.yml", ".github/workflows/vultr-janitor.yml", ".github/workflows/gcp-janitor.yml"]
   workflow_dispatch:
 
 permissions:
@@ -16,6 +16,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: python3 -m unittest discover -s infra/vultr
-      - run: shellcheck -S warning infra/vultr/*.sh infra/bench/*.sh infra/linux/*.sh scripts/ci-large-transfer.sh
+      - run: python3 -m unittest discover -s infra/gcp
+      - run: shellcheck -S warning infra/vultr/*.sh infra/gcp/*.sh infra/bench/*.sh infra/linux/*.sh scripts/ci-large-transfer.sh
       - run: cargo build --release -p sct-cli
       - run: bash infra/bench/selftest.sh target/release/sct

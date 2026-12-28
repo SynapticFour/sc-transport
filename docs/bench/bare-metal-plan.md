@@ -15,6 +15,10 @@ names the TCP it was compared with (connections, congestion control, encryption)
 | Loss-reactive window bounds fail on these paths | background loss ~1 % at any rate; loss=0.02 cut goodput to 120–260 Mbit/s |
 | ACK frequency 8–12 helps a lot on loopback | 975 → 1447–2234 Mbit/s (PR #95); ≥16 stalls (open bug) |
 
+A cheaper first look without the hypervisor's UDP packet limit: two Google Cloud VMs on a private network with
+jumbo frames (MTU 8896, `SCT_MAX_UDP_PAYLOAD=8868`), see [`infra/gcp`](../../infra/gcp/README.md). Its numbers are
+Google's backbone, not the internet, and are reported as such.
+
 ## Candidate bottlenecks (complete list, with status)
 
 Status: **measured** (we have numbers), **excluded** (shown not to limit), **open** (not yet measured),

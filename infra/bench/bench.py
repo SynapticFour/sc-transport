@@ -92,6 +92,15 @@ def parse_variants(spec):
                 env.append(f"{'SCT_CONN_WINDOW_MB' if key == 'win' else 'SCT_STREAM_WINDOW_MB'}={n}")
                 name += f"-{key}{n}"
                 continue
+            if g.startswith("mtu="):
+                # Largest UDP payload (SCT_MAX_UDP_PAYLOAD). The receiver must allow it too:
+                # --receiver-env SCT_MAX_UDP_PAYLOAD=N.
+                n = int(g.split("=", 1)[1])
+                if not 1200 <= n <= 65527:
+                    raise SystemExit(f"--sct-variants: {g!r} (mtu 1200-65527)")
+                env.append(f"SCT_MAX_UDP_PAYLOAD={n}")
+                name += f"-mtu{n}"
+                continue
             if g == "coupled":
                 # One loss-aware window bound shared by all lanes (SCT_CC_COUPLED=1; needs loss=).
                 env.append("SCT_CC_COUPLED=1")
@@ -146,6 +155,9 @@ class Host:
             sys.exit(f"{target!r} must be user@address")
         self.target = target
         self.user, self.addr = target.split("@", 1)
+        # Address the other host uses for test traffic; differs from the SSH address where the
+        # hosts talk over a private network (Google Cloud VPC with jumbo frames).
+        self.data_addr = self.addr
         self.opts = [
             "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={known_hosts}",
             "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=20", "-o", "BatchMode=yes",
@@ -200,7 +212,7 @@ class Host:
     def copy_from(self, remote, local):
         self._scp(f"{self.target}:{remote}", local)
 
-    def wait_ssh(self, minutes=10):
+    def wait_ssh(self, minutes=float(os.environ.get("SCT_BENCH_SSH_WAIT_MIN", "10"))):
         end = time.time() + minutes * 60
         while True:
             try:
@@ -223,9 +235,14 @@ def prepare(host, peer):
         "sysctl -qw net.core.rmem_max=33554432 net.core.wmem_max=33554432 || true; "
         "modprobe tcp_bbr 2>/dev/null || true; "
         "if command -v ufw >/dev/null && ufw status | grep -q 'Status: active'; then "
-        f"ufw allow from {peer.addr} comment {KEY_MARK} >/dev/null; fi"
+        f"ufw allow from {peer.data_addr} comment {KEY_MARK} >/dev/null; fi"
     )
+    host.sudo(f"mountpoint -q ~{host.user}/{DIR} && umount ~{host.user}/{DIR} || true")
     host.run(f"rm -rf ~/{DIR}; mkdir -p ~/{DIR}/in")
+    if TMPFS_GB:
+        # Files in memory: a cloud VM's small boot disk writes ~1 Gbit/s and would be the limit.
+        host.sudo(f"mount -t tmpfs -o size={TMPFS_GB}G,mode=0755 sct-bench ~{host.user}/{DIR} && "
+                  f"mkdir -p ~{host.user}/{DIR}/in && chown -R {host.user}: ~{host.user}/{DIR}")
 
 
 def build_on(host, ref):
@@ -262,7 +279,7 @@ def timed(sender, command, timeout):
 
 def iperf(sender, receiver, extra):
     out = sender.run(
-        f"timeout 60 iperf3 -J -c {receiver.addr} -p {IPERF_PORT} {extra}", check=False, timeout=90
+        f"timeout 60 iperf3 -J -c {receiver.data_addr} -p {IPERF_PORT} {extra}", check=False, timeout=90
     )
     try:
         data = json.loads(out)
@@ -273,11 +290,14 @@ def iperf(sender, receiver, extra):
     return data["end"]
 
 
+TMPFS_GB = 0  # --tmpfs-gb: work directory in memory
+SCT_ENV = ""  # --sct-env: environment for every sct on both hosts
 RECEIVER_ENV = ""  # --receiver-env: environment for `sct recv` (e.g. SCT_CONN_WINDOW_MB=256)
 
 
 def start_receiver(receiver):
-    env = f"env {RECEIVER_ENV} " if RECEIVER_ENV else ""
+    both = " ".join(e for e in (SCT_ENV, RECEIVER_ENV) if e)
+    env = f"env {both} " if both else ""
     receiver.run(
         f"cd ~/{DIR}; pkill -f '[s]ct-bench/sct recv' || true; pkill -f '[i]perf3 -s -p {IPERF_PORT}' || true; sleep 0.3\n"
         f"nohup {env}~/{DIR}/sct recv --port {SCT_PORT} --output-dir in --daemon >recv.log 2>&1 </dev/null &\n"
@@ -443,9 +463,9 @@ def parallel_send_script(sender, receiver, base, name, size, n, timeout):
     lines = ["pids=()"]
     for i, (off, length) in enumerate(ranges(size, n)):
         port = FILE_PORT + 1 + i
-        peer = f"TCP:{receiver.addr}:{port}"
+        peer = f"TCP:{receiver.data_addr}:{port}"
         if base == "tls-file":
-            peer = f"OPENSSL:{receiver.addr}:{port},verify=0"
+            peer = f"OPENSSL:{receiver.data_addr}:{port},verify=0"
         lines.append(
             f"socat -b 262144 -t {timeout} "
             f"SYSTEM:'dd if={name} bs=4M iflag=skip_bytes iflag=count_bytes skip={off} count={length} status=none'!!STDOUT "
@@ -458,9 +478,10 @@ def parallel_send_script(sender, receiver, base, name, size, n, timeout):
 def transfer(tool, sender, receiver, name, size_mb, digest, timeout, extra):
     """Moves one file and returns its goodput in Mbit/s; fills `extra` with CPU and sct counters."""
     if tool.startswith("sct"):
-        cmd = f"./sct send {name} sct://{receiver.addr}:{SCT_PORT} --compression none --json"
-        if tool in SCT_VARIANTS:
-            cmd = f"env {SCT_VARIANTS[tool]} {cmd}"  # timed() runs it under timeout(1)
+        cmd = f"./sct send {name} sct://{receiver.data_addr}:{SCT_PORT} --compression none --json"
+        env = " ".join(e for e in (SCT_ENV, SCT_VARIANTS.get(tool, "")) if e)
+        if env:
+            cmd = f"env {env} {cmd}"  # timed() runs it under timeout(1)
     elif parallel_file_tool(tool):
         base, n = parallel_file_tool(tool)
         size = int(sender.run(f"cd ~/{DIR}; stat -c %s {name}"))
@@ -469,15 +490,15 @@ def transfer(tool, sender, receiver, name, size_mb, digest, timeout, extra):
         cmd = "bash par_send.sh"
     elif tool in ("tcp-file", "tls-file"):
         start_file_listener(receiver, tool, name, timeout)
-        peer = f"TCP:{receiver.addr}:{FILE_PORT}"
+        peer = f"TCP:{receiver.data_addr}:{FILE_PORT}"
         if tool == "tls-file":
-            peer = f"OPENSSL:{receiver.addr}:{FILE_PORT},verify=0"
+            peer = f"OPENSSL:{receiver.data_addr}:{FILE_PORT},verify=0"
         # Bidirectional, so socat waits until the receiver closes after writing the last byte.
         cmd = f"socat -b 262144 -t {timeout} OPEN:{name},rdonly!!STDOUT {peer}"
     else:
         cmd = (
             "rsync --whole-file --inplace -e 'ssh -i ./key -o StrictHostKeyChecking=accept-new "
-            f"-o UserKnownHostsFile=./known -o BatchMode=yes' {name} {receiver.target}:{DIR}/in/{name}"
+            f"-o UserKnownHostsFile=./known -o BatchMode=yes' {name} {receiver.user}@{receiver.data_addr}:{DIR}/in/{name}"
         )
     threads_before = thread_snapshot(receiver)
     percpu_before = percpu_snapshot(receiver)
@@ -522,7 +543,7 @@ def measure(args, sender, receiver, rows):
         except (RuntimeError, subprocess.TimeoutExpired) as err:
             mbps, error = "", str(err).replace("\n", " ")[-200:]
             for host in (sender, receiver):
-                error = error.replace(host.addr, "HOST")
+                error = error.replace(host.addr, "HOST").replace(host.data_addr, "HOST")
             start_receiver(receiver)
         rows.append({"run": run, "tool": tool, "size_mb": size, "mbit_s": mbps, "error": error, **extra})
         cpu = ""
@@ -568,14 +589,20 @@ def parse_ladder_step(spec):
 
 
 def path_facts(args, sender, receiver):
-    ping = sender.run(f"ping -q -c 20 -i 0.2 {receiver.addr} | tail -1", check=False)
+    ping = sender.run(f"ping -q -c 20 -i 0.2 {receiver.data_addr} | tail -1", check=False)
     facts = {"ping_avg_ms": ping.split("=")[1].split("/")[1] if "=" in ping else None}
+    # Interface MTU, and whether an 8868-byte payload (jumbo frame) crosses the path unfragmented.
+    facts["sender_mtu"] = sender.run(f"{NETEM_DEV}; cat /sys/class/net/$dev/mtu", check=False).strip()
+    if facts["sender_mtu"].isdigit() and int(facts["sender_mtu"]) > 1500:
+        jumbo = sender.run(f"ping -q -M do -s {int(facts['sender_mtu']) - 28} -c 3 -W 2 {receiver.data_addr} "
+                           ">/dev/null 2>&1 && echo yes || echo no", check=False).strip()
+        facts["jumbo_frames_on_path"] = jumbo == "yes"
     try:
         udp = iperf(sender, receiver, f"-u -b {args.udp_mbit}M -t 5")["sum"]
         facts["udp_offered_mbit_s"] = args.udp_mbit
         facts["udp_loss_percent"] = round(udp["lost_percent"], 2)
     except (RuntimeError, KeyError) as err:
-        facts["udp_probe_error"] = str(err).replace(receiver.addr, "HOST")
+        facts["udp_probe_error"] = str(err).replace(receiver.data_addr, "HOST")
     # UDP ceiling: offer rising rates for 10 s each and see where loss starts. One flow, then
     # four flows at the top rate, to tell a per-flow limit from a per-host one. 1400-byte
     # datagrams, about what QUIC sends.
@@ -599,7 +626,7 @@ def path_facts(args, sender, receiver):
             step["jitter_ms"] = round(total.get("jitter_ms", 0), 3)
             step["kpps_sent"] = round(step["sent_mbit_s"] * 1e6 / 8 / size / 1000, 1)
         except (RuntimeError, KeyError) as err:
-            step["error"] = str(err).replace(receiver.addr, "HOST")
+            step["error"] = str(err).replace(receiver.data_addr, "HOST")
         log(f"udp ladder {rate} Mbit/s x{flows} {size} B burst {burst or 1}: {step}")
         ladder.append(step)
     if ladder:
@@ -733,10 +760,12 @@ def cleanup(sender, receiver):
             host.run(
                 f"pkill -f '[s]ct-bench/sct' || true; pkill -f '[i]perf3 -s -p {IPERF_PORT}' || true; "
                 f"pkill -f '[s]ocat .*{FILE_PORT}' || true; "
-                f"rm -rf ~/{DIR}; "
+                f"rm -rf ~/{DIR}/* 2>/dev/null || true; rm -rf ~/{DIR} 2>/dev/null || true; "
                 f"if [ -f ~/.ssh/authorized_keys ]; then sed -i '/{KEY_MARK}$/d' ~/.ssh/authorized_keys; fi",
                 check=False, timeout=60)
-            host.sudo(f"if command -v ufw >/dev/null; then ufw delete allow from {peer.addr} >/dev/null 2>&1; fi",
+            host.sudo(f"mountpoint -q ~{host.user}/{DIR} && umount ~{host.user}/{DIR} && rmdir ~{host.user}/{DIR}; "
+                      "true", check=False, timeout=60)
+            host.sudo(f"if command -v ufw >/dev/null; then ufw delete allow from {peer.data_addr} >/dev/null 2>&1; fi",
                       check=False, timeout=60)
         except subprocess.TimeoutExpired:
             log("cleanup on a host timed out")
@@ -770,6 +799,12 @@ def main():
                    help="after a tool fails in run 1, skip it in later runs (saves the transfer timeouts)")
     p.add_argument("--probe-only", action="store_true",
                    help="measure the path (ping, UDP probes) and TCP in memory, but no file transfers")
+    p.add_argument("--sender-data-addr", help="address the receiver uses for the sender (default: its SSH address)")
+    p.add_argument("--receiver-data-addr", help="address the sender sends test traffic to (default: its SSH address)")
+    p.add_argument("--sct-env", default="",
+                   help="environment for sct on both hosts, e.g. 'SCT_MAX_UDP_PAYLOAD=8868'")
+    p.add_argument("--tmpfs-gb", type=int, default=0,
+                   help="put the work directory in a tmpfs of this size (files in memory, not on disk)")
     p.add_argument("--out", default=None)
     p.add_argument("--provider", default="own hosts")
     p.add_argument("--sender-location", default="sender")
@@ -789,6 +824,10 @@ def main():
     if any(not re.fullmatch(r"SCT_[A-Z0-9_]+=[A-Za-z0-9._-]+", kv) for kv in args.receiver_env.split()):
         sys.exit("--receiver-env: space separated SCT_NAME=value")
     RECEIVER_ENV = args.receiver_env
+    global SCT_ENV, TMPFS_GB
+    if any(not re.fullmatch(r"SCT_[A-Z0-9_]+=[A-Za-z0-9._-]+", kv) for kv in args.sct_env.split()):
+        sys.exit("--sct-env: space separated SCT_NAME=value")
+    SCT_ENV, TMPFS_GB = args.sct_env, args.tmpfs_gb
     SCT_VARIANTS.update(parse_variants(args.sct_variants))
     FILE_TOOLS[1:1] = list(SCT_VARIANTS)
     # Fair comparison for multi-lane sct: the same file over N TCP (and TLS) connections.
@@ -802,6 +841,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         sender = Host(args.sender, args.key, f"{tmp}/known_hosts")
         receiver = Host(args.receiver, args.key, f"{tmp}/known_hosts")
+        sender.data_addr = args.sender_data_addr or sender.addr
+        receiver.data_addr = args.receiver_data_addr or receiver.addr
         rows = []
         try:
             for host, peer in ((sender, receiver), (receiver, sender)):
@@ -820,7 +861,10 @@ def main():
             # Disk write speed of the receiver's target directory (2 GB, flushed), so a slow disk
             # is not mistaken for a network limit.
             disk = receiver.run(
-                f"cd ~/{DIR}/in && dd if=/dev/zero of=ddtest bs=4M count=500 conv=fdatasync 2>&1 | tail -1; rm -f ddtest",
+                # 2 GB on disk; 256 MB in a tmpfs, which would otherwise fill up. `|| true`: a failed
+                # dd must not leave its file behind.
+                f"cd ~/{DIR}/in && {{ dd if=/dev/zero of=ddtest bs=4M count={64 if TMPFS_GB else 500} "
+                "conv=fdatasync 2>&1 | tail -1; } || true; rm -f ddtest",
                 check=False, timeout=600).strip()
             log(f"receiver disk write: {disk}")
             facts = "uname -r; nproc; awk '/MemTotal/{print int($2/1024)}' /proc/meminfo"
@@ -835,6 +879,8 @@ def main():
                 "sizes_mb": args.sizes, "repeats": args.repeats,
                 "path": path_facts(args, sender, receiver),
                 "receiver_disk_write": disk,
+                "workdir": f"tmpfs {TMPFS_GB} GB" if TMPFS_GB else "disk",
+                "sct_env": SCT_ENV, "private_data_path": receiver.data_addr != receiver.addr,
             }
             log(f"path: {env['path']}")
             # Receive queues of the receiver's NIC, and optionally Receive Packet Steering: the

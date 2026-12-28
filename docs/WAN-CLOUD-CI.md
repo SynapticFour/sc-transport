@@ -37,6 +37,12 @@ bash scripts/wan_test_flyio.sh
 
 Creates servers in two or more of Vultr's regions (Johannesburg, Singapore, São Paulo, Sydney, ...), compares `sct` with rsync and TCP, and deletes them. One secret, about 0.06 USD per hour. See [`infra/vultr/README.md`](../infra/vultr/README.md).
 
+## Google Cloud: without hypervisor UDP limits
+
+Two VMs on a private network with jumbo frames (MTU 8896), so sct can send 8868-byte packets over
+Google's backbone. Shows sct's ceiling, not internet performance. Capped at 50 in total by a ledger,
+a traffic watchdog on each VM and Google's own VM time limit. See [`infra/gcp/README.md`](../infra/gcp/README.md).
+
 ## Your own hosts and the netem campaign
 
 `infra/bench/bench.py` runs the same comparison between two hosts you already have. The Linux `tc netem` campaign, which closes the open items in [`PRODUCTION-READINESS-CHECKLIST.md`](PRODUCTION-READINESS-CHECKLIST.md) section A, needs one Ubuntu 24.04 host with root, or `MODE=campaign bash infra/vultr/run.sh`. See [`infra/linux/README.md`](../infra/linux/README.md).

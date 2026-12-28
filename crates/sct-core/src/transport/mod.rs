@@ -147,7 +147,7 @@ impl SctEndpoint {
             configured_udp_socket(config.bind_addr, suggested_buf as usize, config.enable_gso)
                 .map_err(|e| TransportError::Io(e.to_string()))?;
         let endpoint = Endpoint::new(
-            EndpointConfig::default(),
+            endpoint_config()?,
             Some(server_config),
             socket,
             Arc::new(TokioRuntime),
@@ -179,13 +179,8 @@ impl SctEndpoint {
         let socket =
             configured_udp_socket(config.bind_addr, suggested_buf as usize, config.enable_gso)
                 .map_err(|e| TransportError::Io(e.to_string()))?;
-        let mut endpoint = Endpoint::new(
-            EndpointConfig::default(),
-            None,
-            socket,
-            Arc::new(TokioRuntime),
-        )
-        .map_err(|e| TransportError::Quic(e.to_string()))?;
+        let mut endpoint = Endpoint::new(endpoint_config()?, None, socket, Arc::new(TokioRuntime))
+            .map_err(|e| TransportError::Quic(e.to_string()))?;
         endpoint.set_default_client_config(client_config);
         debug!("sct client endpoint bound at {}", config.bind_addr);
         Ok(Self { endpoint })
@@ -283,6 +278,33 @@ fn ack_freq_from_env() -> Option<u32> {
         .filter(|&n| n >= 1)
 }
 
+/// `SCT_MAX_UDP_PAYLOAD=N` (1200-65527): largest UDP payload sct may send and accept. Default
+/// 1452 (quinn's path MTU search stops there, fitting a 1500-byte Ethernet MTU). Paths with jumbo
+/// frames carry far more per packet: a Google Cloud VPC with MTU 8896 fits 8868 bytes (8896 minus
+/// 20 IPv4 and 8 UDP header bytes). Set the same value on both ends; quinn still discovers the
+/// path MTU and only uses sizes the path has carried.
+fn max_udp_payload_from_env() -> Result<Option<u16>> {
+    let Ok(raw) = std::env::var("SCT_MAX_UDP_PAYLOAD") else {
+        return Ok(None);
+    };
+    match raw.parse::<u16>() {
+        Ok(n) if (1200..=65_527).contains(&n) => Ok(Some(n)),
+        _ => Err(TransportError::Quic(format!(
+            "SCT_MAX_UDP_PAYLOAD={raw}: expected a number from 1200 to 65527"
+        ))
+        .into()),
+    }
+}
+
+fn endpoint_config() -> Result<EndpointConfig> {
+    let mut cfg = EndpointConfig::default();
+    if let Some(n) = max_udp_payload_from_env()? {
+        cfg.max_udp_payload_size(n)
+            .map_err(|e| TransportError::Quic(e.to_string()))?;
+    }
+    Ok(cfg)
+}
+
 fn apply_sparq_quinn_transport(
     transport: &mut quinn::TransportConfig,
     config: &TransportConfig,
@@ -290,6 +312,11 @@ fn apply_sparq_quinn_transport(
     transport.max_concurrent_bidi_streams(config.max_concurrent_streams.into());
     transport.max_concurrent_uni_streams((config.max_concurrent_streams.saturating_mul(4)).into());
     transport.congestion_controller_factory(congestion_factory_from_env());
+    if let Some(n) = max_udp_payload_from_env()? {
+        let mut mtu = quinn::MtuDiscoveryConfig::default();
+        mtu.upper_bound(n);
+        transport.mtu_discovery_config(Some(mtu));
+    }
     // Experiment switch: SCT_GSO=0 sends every datagram with its own syscall instead of GSO
     // batches (~9 datagrams per send), to test whether bursts are policed outside the host.
     if std::env::var("SCT_GSO").is_ok_and(|v| v == "0") {
