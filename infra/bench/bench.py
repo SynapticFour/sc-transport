@@ -861,7 +861,10 @@ def main():
             # Disk write speed of the receiver's target directory (2 GB, flushed), so a slow disk
             # is not mistaken for a network limit.
             disk = receiver.run(
-                f"cd ~/{DIR}/in && dd if=/dev/zero of=ddtest bs=4M count=500 conv=fdatasync 2>&1 | tail -1; rm -f ddtest",
+                # 2 GB on disk; 256 MB in a tmpfs, which would otherwise fill up. `|| true`: a failed
+                # dd must not leave its file behind.
+                f"cd ~/{DIR}/in && {{ dd if=/dev/zero of=ddtest bs=4M count={64 if TMPFS_GB else 500} "
+                "conv=fdatasync 2>&1 | tail -1; } || true; rm -f ddtest",
                 check=False, timeout=600).strip()
             log(f"receiver disk write: {disk}")
             facts = "uname -r; nproc; awk '/MemTotal/{print int($2/1024)}' /proc/meminfo"
