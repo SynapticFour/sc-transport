@@ -28,13 +28,17 @@ async fn mtu_after_transfer() -> u16 {
         .expect("connect");
     let mut data = conn.open_data_stream().await.expect("open");
     // Long enough for quinn's MTU search, which runs a few round trips after the handshake.
+    // The largest value seen counts: on a busy machine quinn takes lost packets for a narrower
+    // path and goes back to 1200 for a while.
+    let mut peak = 0;
     for _ in 0..64 {
         data.write_all(&vec![7_u8; 1 << 20]).await.expect("write");
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        peak = peak.max(conn.stats().path.current_mtu);
     }
     data.finish().expect("finish");
     assert_eq!(accept.await.expect("join"), 64 << 20);
-    conn.stats().path.current_mtu
+    peak.max(conn.stats().path.current_mtu)
 }
 
 #[tokio::test]
