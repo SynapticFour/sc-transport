@@ -1,6 +1,6 @@
 # sc-transport
 
-Transport layer for [Synaptic Core](https://github.com/SynapticFour/Synaptic-Core).
+Transport layer for Synaptic Core, a service whose repository is not public.
 Provides implementations of the `Transport` trait for telemetry delivery:
 
 **Synaptic Core stack:** see **[docs/ECOSYSTEM.md](docs/ECOSYSTEM.md)** for sc-specs, Synaptic-Core, and Synaptic-Core-Test.
